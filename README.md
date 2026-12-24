@@ -1,98 +1,236 @@
+<div align="center">
+
 # WhatsApp MCP Server
 
-Most WhatsApp automation setups either spin up a heavy headless browser (500 MB–1 GB of RAM) or hand your private chat history over to a cloud service with zero per-contact safety checks.
+**Connect any AI assistant to your personal WhatsApp — lightweight, local-first, and strictly permission-gated.**
 
-**WhatsApp MCP Server** is a lightweight, native Go [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server powered by `whatsmeow`. It runs directly against WhatsApp's Multi-Device WebSocket protocol (~30 MB RAM, near-zero idle CPU), stores messages locally in SQLite, and enforces strict per-contact permission guardrails before any AI assistant reads private chats or sends messages.
+[![Go](https://img.shields.io/badge/Go-1.23+-00ADD8?style=flat-square&logo=go&logoColor=white)](https://go.dev/)
+[![MCP](https://img.shields.io/badge/Protocol-MCP-6C5CE7?style=flat-square)](https://modelcontextprotocol.io)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-2D3436?style=flat-square)](#installation)
+[![RAM](https://img.shields.io/badge/RAM-~30%20MB-00B894?style=flat-square)](#why-this-instead-of-browser-bots)
+[![Release](https://img.shields.io/github/v/release/gauravrajpurohit110-star/whatsapp-mcp-server?style=flat-square&label=Release&color=0984E3)](https://github.com/gauravrajpurohit110-star/whatsapp-mcp-server/releases)
+
+[Quick Start](#quick-start) · [Features](#key-features) · [Tools](#available-mcp-tools) · [Security](#security--guardrails) · [AI Agent Setup](./SETUP_AGENT.md)
+
+</div>
 
 ---
 
-## Key Capabilities
+## The Problem
 
-- **Local & Lightweight:** Native Go binary with no Chromium/Puppeteer required. Your WhatsApp session and message database never leave your machine.
-- **Strict Permission Guardrails:**
-  - Group message reading can be enabled freely (`allow_all_groups_read`).
-  - Private 1-on-1 reads and **all** outgoing messages require either explicit whitelist approval or interactive confirmation via a Windows popup (**Allow Once**, **Always Allow**, or **Deny**) with a 45-second timeout.
-  - Search results and recent chat previews automatically filter/redact unapproved private chats.
-- **On-Demand History & Media:**
-  - Pull older messages for a single specific chat on demand (`sync_chat_history`) without bloating your database.
-  - Track unread incoming messages (`unread_only` filter and `get_unread_messages`).
-  - Download and decrypt attached images, PDFs, videos, and audio on demand (`download_media`).
-- **Two Secure Transport Modes:**
-  - **Stdio Mode** (default) for local desktop clients such as Claude Desktop, Cursor, or Antigravity.
-  - **HTTP/SSE & Streamable HTTP Mode** (`--http 127.0.0.1:8080`) with constant-time Bearer token auth for remote/tunnelled clients.
-- **Rich Messaging:** Send text messages, documents (`send_whatsapp_document`), and optional voice notes (`send_whatsapp_voice_message` via Gradium Phonon + `ffmpeg`).
+Connecting an AI assistant to WhatsApp usually forces an uncomfortable trade-off:
+
+- **Heavy browser automation** spins up a headless Chrome/Edge instance that eats **500 MB–1 GB of RAM**, breaks on WhatsApp Web DOM updates, and drains laptop battery.
+- **Cloud-hosted bots** store your WhatsApp encryption keys and private conversations on someone else's server.
+- **Unrestricted AI access** lets a model freely read private 1-on-1 chats or fire off messages to the wrong contact with no confirmation step.
+
+## The Solution
+
+**WhatsApp MCP Server** is a single, native Go binary built on `whatsmeow` and the **Model Context Protocol (MCP)**. It speaks WhatsApp's Multi-Device WebSocket protocol directly—no browser required—keeps your session and message history strictly in a local SQLite database, and puts **you** in control with per-contact guardrails and on-demand approval popups.
+
+---
+
+## Why This Instead of Browser Bots?
+
+| | WhatsApp MCP Server (Go) | Browser Bots (Puppeteer / Selenium) |
+| :--- | :--- | :--- |
+| **Memory Usage** | **~30 MB RAM** | 500 MB – 1 GB+ RAM |
+| **Idle CPU** | **Near 0%** | Continuous background tabs |
+| **Dependencies** | Single binary (no browser) | Chromium + Node/Python drivers |
+| **Privacy** | 100% local SQLite DB | Often tied to cloud relays |
+| **Safety** | Per-contact whitelist + approval popup | Usually all-or-nothing |
+| **Transports** | Stdio + authenticated HTTP/SSE | Custom wrappers |
+
+---
+
+## How It Works
+
+```mermaid
+flowchart LR
+    AI["AI Client<br/>(Claude, Cursor, Antigravity, Web)"] -->|Stdio or HTTPS + Bearer Token| MCP["whatsapp-mcp<br/>(Go MCP Server)"]
+    MCP --> Guard{"Guardrail Check<br/>(whitelist.json)"}
+    Guard -->|Group Read| DB[("Local SQLite<br/>(WAL Mode)")]
+    Guard -->|Unapproved Private Read<br/>or Any Send| Popup["Desktop Approval Popup<br/>Allow Once · Always Allow · Deny"]
+    Popup -->|Approved| WA["WhatsApp Multi-Device<br/>(whatsmeow WebSocket)"]
+    Popup -->|Denied| AI
+    DB <--> WA
+```
+
+---
+
+## Key Features
+
+- **Native & Ultra-Lightweight** — Single compiled binary speaking WhatsApp Multi-Device directly. Uses ~30 MB RAM and stays silent on stdout so MCP JSON-RPC never breaks.
+- **Strict Permission Guardrails** — Reading group chats is configurable (`allow_all_groups_read`). Private 1-on-1 reads and **every** outgoing message require either pre-approval in `whitelist.json` or live confirmation via a top-most Windows dialog (**Allow Once**, **Always Allow**, **Deny**) with a 45-second auto-deny timeout.
+- **Privacy-Aware Search & Previews** — `search_messages` and `get_unread_messages` exclude unapproved private chats, and `list_recent_chats` automatically redacts their previews.
+- **On-Demand Chat History Sync** — Keep your database small. Pull older message history for **one specific chat** whenever you need it via `sync_chat_history`, without mirroring your entire account.
+- **Unread Tracking & Smart JID Resolution** — Filter by `unread_only`, check live read receipts, and query chats by phone number, contact name, group name, or `@lid` seamlessly.
+- **On-Demand Media Downloads** — Stores encrypted media pointers and decrypts images, PDFs, videos, audio, and stickers locally only when requested (`download_media`).
+- **Two Secure Transport Modes** — Run locally over **Stdio** for desktop AI apps, or launch **HTTP/SSE & Streamable HTTP** (`--http 127.0.0.1:8080`) protected by constant-time Bearer token auth.
+- **Files & Optional Voice Notes** — Send text messages, upload documents (`send_whatsapp_document`), and optionally synthesize expressive TTS voice notes (`send_whatsapp_voice_message` with Gradium Phonon + `ffmpeg`).
 
 ---
 
 ## Quick Start
 
-1. **Get the binary** from the [Releases](https://github.com/gauravrajpurohit110-star/whatsapp-mcp-server/releases) page (or build via the included GitHub Actions workflow).
-2. **Create your local whitelist** from the template:
-   ```bash
-   cp whitelist.example.json whitelist.json
-   ```
-   Edit `whitelist.json` with the contacts you want to pre-approve.
-3. **Pair WhatsApp once** (QR code):
-   ```bash
-   ./whatsapp-mcp.exe --pair-qr
-   ```
-   Open WhatsApp on your phone → **Linked Devices** → **Link a Device** and scan the QR code. The session is saved locally in `neonize_session.sqlite3`.
-4. **Connect your MCP client:**
-   - **Local (Stdio):**
-     ```json
-     {
-       "mcpServers": {
-         "whatsapp": {
-           "command": "/path/to/whatsapp-mcp.exe"
-         }
-       }
-     }
-     ```
-   - **Remote / HTTPS Tunnel (Bearer Auth):**
-     ```bash
-     ./whatsapp-mcp.exe --http 127.0.0.1:8080
-     ```
-     The server prints and persists a random Bearer token in `.mcp_token`. Connect your client to `/mcp` (Streamable HTTP) or `/sse` (SSE) with:
-     ```text
-     Authorization: Bearer <token>
-     ```
+### 1. Download or Build
 
-For a step-by-step setup guide designed for AI coding assistants, see [`SETUP_AGENT.md`](./SETUP_AGENT.md).
+- **Prebuilt Binary (Windows):** Download `whatsapp-mcp.exe` from the [Releases](https://github.com/gauravrajpurohit110-star/whatsapp-mcp-server/releases) page.
+- **Build from Source (Windows / Linux):** Requires Go 1.23+ with CGO and a C compiler (`gcc` / MinGW-w64):
+  ```bash
+  CGO_ENABLED=1 go build -ldflags="-s -w" -o whatsapp-mcp.exe main.go
+  ```
+
+### 2. Configure Your Whitelist
+
+Copy the template and customize it with your own contacts:
+
+```bash
+cp whitelist.example.json whitelist.json
+```
+
+```json
+{
+  "allow_all_groups_read": true,
+  "contacts": {
+    "15551234567": {
+      "name": "Example Contact",
+      "always_allow_read": false,
+      "always_allow_send": false
+    }
+  }
+}
+```
+
+### 3. Pair WhatsApp (One-Time QR Scan)
+
+```bash
+./whatsapp-mcp.exe --pair-qr
+```
+
+Open WhatsApp on your phone → **Linked Devices** → **Link a Device** and scan the QR code printed in the terminal (or saved to `whatsapp_qr.png`). Once connected, your session is stored locally in `neonize_session.sqlite3`.
+
+### 4. Connect Your AI Client
+
+#### Option A — Local Desktop (Stdio Mode, Default)
+
+Add to your MCP config (Claude Desktop, Cursor, Antigravity, etc.):
+
+```json
+{
+  "mcpServers": {
+    "whatsapp": {
+      "command": "/absolute/path/to/whatsapp-mcp.exe"
+    }
+  }
+}
+```
+
+#### Option B — Remote / Web AI Clients (HTTP/SSE + Bearer Auth)
+
+Start the server bound strictly to localhost:
+
+```bash
+./whatsapp-mcp.exe --http 127.0.0.1:8080
+```
+
+On first run, a random Bearer token (`wmcp_...`) is generated and saved to `.mcp_token`. Expose `http://127.0.0.1:8080` through an encrypted HTTPS tunnel (such as OpenSSH `localhost.run`, Tailscale Funnel, or a named Cloudflare Tunnel), then configure your client with:
+
+- **Streamable HTTP URL:** `https://<your-tunnel-domain>/mcp`
+- **SSE URL:** `https://<your-tunnel-domain>/sse`
+- **Header:** `Authorization: Bearer <token from .mcp_token>`
+
+> [!TIP]
+> Setting up with an AI coding assistant? Point it directly to [`SETUP_AGENT.md`](./SETUP_AGENT.md) for a step-by-step interactive walkthrough.
 
 ---
 
 ## Available MCP Tools
 
-| Tool | Description |
-| :--- | :--- |
-| `get_whatsapp_status` | Session connection health, DB stats, and unread count |
-| `list_recent_chats` | Recent chats with unread counts (`unread_only` supported, private previews redacted) |
-| `get_unread_messages` | Unread incoming messages across groups and approved private chats |
-| `read_chat_messages` | Messages for a chat/contact/group (`unread_only`, `@lid` & name resolution) |
-| `search_messages` | Keyword search across groups and approved private chats |
-| `sync_chat_history` | On-demand older history sync for a single chat |
-| `download_media` | Decrypt and save an attached image/file/audio/video locally |
-| `send_whatsapp_message` | Send a text message (guardrail-protected) |
-| `send_whatsapp_document` | Upload and send a local file (guardrail-protected) |
-| `send_whatsapp_voice_message` | Optional TTS voice note (requires `PHONON_EXE` + `FFMPEG_EXE`) |
-| `list_whatsapp_groups` | List joined groups with JIDs, names, and topics |
-| `get_group_participants` | List members and admins for a group |
-| `list_whitelist` | View current contact permissions |
-| `update_whitelist_contact` | Add or update contact/group permissions in `whitelist.json` |
+### Reading & History
+| Tool | Purpose | Guardrail |
+| :--- | :--- | :--- |
+| `get_whatsapp_status` | Connection state, DB size, total & unread counts | Open |
+| `list_recent_chats` | Recent chats with unread counts (`unread_only` filter) | Private previews redacted |
+| `get_unread_messages` | Unread incoming messages across allowed chats | Filtered by whitelist |
+| `read_chat_messages` | Messages by phone, name, group name, or JID (`unread_only`) | Popup for unapproved 1-on-1 |
+| `search_messages` | Keyword search across stored messages | Filtered by whitelist |
+| `sync_chat_history` | On-demand older message sync for one specific chat | Popup for unapproved 1-on-1 |
+| `download_media` | Decrypt & save an attachment locally by `message_id` | Popup for unapproved 1-on-1 |
+
+### Sending
+| Tool | Purpose | Guardrail |
+| :--- | :--- | :--- |
+| `send_whatsapp_message` | Send a text message to a contact or group | Always gated |
+| `send_whatsapp_document` | Upload and send a local file/document | Always gated |
+| `send_whatsapp_voice_message` | Optional TTS voice note (`PHONON_EXE` + `FFMPEG_EXE`) | Always gated |
+
+### Groups & Permissions
+| Tool | Purpose | Guardrail |
+| :--- | :--- | :--- |
+| `list_whatsapp_groups` | List joined groups with JIDs, names, and topics | Open |
+| `get_group_participants` | List members and admins of a group | Open |
+| `list_whitelist` | View current contact permissions | Open |
+| `update_whitelist_contact` | Add or update contact/group permissions in `whitelist.json` | Open |
+
+---
+
+## Optional Configuration
+
+<details>
+<summary><b>CLI Flags & Environment Variables</b></summary>
+
+| Flag / Env Var | Default | Description |
+| :--- | :--- | :--- |
+| `--db` | `./neonize_session.sqlite3` | Path to SQLite session & message database |
+| `--whitelist` | `./whitelist.json` | Path to whitelist permissions file |
+| `--pair-qr` | `false` | Start in one-time QR pairing mode |
+| `--http` | *(disabled)* | Run HTTP/SSE & Streamable HTTP on address (e.g. `127.0.0.1:8080`) |
+| `--token` / `WHATSAPP_MCP_TOKEN` | `.mcp_token` | Bearer token for HTTP mode |
+| `--list-groups` | `false` | Print joined groups as JSON and exit |
+| `--get-group` | `""` | Print participants for a group name/JID and exit |
+| `PHONON_EXE` | `PATH` lookup | Optional path to Gradium Phonon `ptts.exe` |
+| `FFMPEG_EXE` | `PATH` lookup | Optional path to `ffmpeg.exe` for Opus encoding |
+| `PHONON_VOICE_PATH` | built-in voice | Optional `.safetensors` voice model path |
+
+</details>
+
+---
+
+## Security & Guardrails
+
+- **Local-Only Session Storage:** `neonize_session.sqlite3`, `.mcp_token`, `whitelist.json`, `downloads/`, and `whatsapp_qr.png` stay strictly on your machine and are excluded from version control.
+- **Constant-Time Auth:** HTTP mode verifies every MCP request with `crypto/subtle.ConstantTimeCompare` and rejects missing/invalid tokens with `401 Unauthorized`.
+- **Fail-Closed Defaults:** Unlisted or unapproved private contacts cannot be read or messaged without your explicit confirmation. If a popup is ignored for 45 seconds, the request is automatically denied.
+- **Proxy-Safe Host Normalization:** Normalizes the `Host` header *only after* Bearer token authentication succeeds, keeping tunneled HTTPS connections clean without weakening auth.
+
+---
+
+## Troubleshooting
+
+- **On-demand `sync_chat_history` returns no anchor message:** WhatsApp requires at least one message for that chat in your local SQLite DB to anchor an older-history request. Receive or send one message in that chat while connected, then retry.
+- **Old media fails to download:** Very old attachments whose CDN link has expired on WhatsApp's servers can no longer be fetched remotely—only your phone's local storage retains them.
+- **QR code not needed on restart:** Your session persists inside `neonize_session.sqlite3`. Only re-run `--pair-qr` if you manually unlink the device from your phone.
 
 ---
 
 ## Tech Stack
 
 - **Language:** Go 1.23+
-- **WhatsApp Protocol:** `go.mau.fi/whatsmeow`
-- **MCP Framework:** `github.com/mark3labs/mcp-go`
-- **Database:** SQLite (`github.com/mattn/go-sqlite3`, WAL mode)
-- **QR & Pairing:** `github.com/mdp/qrterminal/v3`, `github.com/skip2/go-qrcode`
+- **WhatsApp Protocol:** [`go.mau.fi/whatsmeow`](https://github.com/tulir/whatsmeow)
+- **MCP SDK:** [`github.com/mark3labs/mcp-go`](https://github.com/mark3labs/mcp-go)
+- **Storage:** SQLite via [`github.com/mattn/go-sqlite3`](https://github.com/mattn/go-sqlite3) (WAL mode)
+- **QR Pairing:** `github.com/mdp/qrterminal/v3`, `github.com/skip2/go-qrcode`
 - **Optional Voice Notes:** Gradium Phonon (`PHONON_EXE`) + `ffmpeg` (`FFMPEG_EXE`)
 
 ---
 
-## Credits
+## License
+
+Copyright (c) 2026 **Gaurav Rajpurohit**. All Rights Reserved. See [`LICENSE`](./LICENSE) for details.
+
+<div align="center">
 
 Developed by **Gaurav Rajpurohit** · [GitHub](https://github.com/gauravrajpurohit110-star) · [LinkedIn](https://www.linkedin.com/in/gaurav-rajpurohit-2795a53b7)
+
+</div>
