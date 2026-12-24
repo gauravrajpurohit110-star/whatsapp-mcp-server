@@ -1,0 +1,16 @@
+*.exe
+*.exe.bak
+*.bak
+*.sqlite3*
+*.log
+*.tmp*
+.mcp_token
+.env
+.env.*
+whatsapp_qr.png
+whitelist.json
+general_students.json
+stdout.txt
+stderr.txt
+downloads/
+whatsapp.ps1

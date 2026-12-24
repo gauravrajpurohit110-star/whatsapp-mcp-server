@@ -1,0 +1,54 @@
+name: Build WhatsApp MCP Server
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Cross-Compile Windows Binary
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: '1.23'
+        check-latest: true
+
+    - name: Install MinGW Cross Compiler
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y gcc-mingw-w64-x86-64
+
+    - name: Download Go dependencies
+      run: |
+        go get go.mau.fi/whatsmeow@latest
+        go get github.com/mattn/go-sqlite3@latest
+        go get github.com/mark3labs/mcp-go@latest
+        go get github.com/skip2/go-qrcode@latest
+        go get github.com/mdp/qrterminal/v3@latest
+        go get google.golang.org/protobuf@latest
+        go mod tidy
+
+    - name: Build Standalone Windows Executable
+      env:
+        CGO_ENABLED: 1
+        CC: x86_64-w64-mingw32-gcc
+        GOOS: windows
+        GOARCH: amd64
+      run: |
+        go build -v -ldflags="-s -w" -o whatsapp-mcp.exe main.go
+
+    - name: Upload Binary to GitHub Release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        gh release view latest >/dev/null 2>&1 || gh release create latest --title "Latest Build" --notes "Automated Windows build"
+        gh release upload latest whatsapp-mcp.exe --clobber

@@ -1,0 +1,10 @@
+{
+  "allow_all_groups_read": true,
+  "contacts": {
+    "15551234567": {
+      "name": "Example Contact",
+      "always_allow_read": false,
+      "always_allow_send": false
+    }
+  }
+}
