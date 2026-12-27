@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -19,6 +20,11 @@ type MessageRecord struct {
 	IsGroup    bool      `json:"is_group"`
 	IsRead     bool      `json:"is_read"`
 	HasMedia   bool      `json:"has_media"`
+}
+
+type BatchMessage struct {
+	Record    *MessageRecord
+	MediaJSON string
 }
 
 type MediaRecord struct {
@@ -42,7 +48,40 @@ type MessageStore struct {
 	db *sql.DB
 }
 
-var storeNonDigits = regexp.MustCompile(`\D`)
+var (
+	storeNonDigits = regexp.MustCompile(`\D`)
+	likeEscaper    = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+)
+
+func escapeLike(s string) string {
+	return likeEscaper.Replace(s)
+}
+
+func normalizeStorePhone(clean string) string {
+	digits := storeNonDigits.ReplaceAllString(clean, "")
+	if len(digits) == 10 {
+		cc := "91"
+		if envCC, ok := os.LookupEnv("WHATSAPP_DEFAULT_COUNTRY_CODE"); ok {
+			cc = storeNonDigits.ReplaceAllString(envCC, "")
+		}
+		if cc != "" {
+			digits = cc + digits
+		}
+	}
+	return digits
+}
+
+func isStorePhoneLike(clean string) bool {
+	if clean == "" || strings.Contains(clean, "@") {
+		return false
+	}
+	for _, r := range clean {
+		if (r < '0' || r > '9') && r != '+' && r != '-' && r != ' ' && r != '(' && r != ')' {
+			return false
+		}
+	}
+	return len(storeNonDigits.ReplaceAllString(clean, "")) >= 7
+}
 
 func NewMessageStore(db *sql.DB) (*MessageStore, error) {
 	s := &MessageStore{db: db}
@@ -63,7 +102,8 @@ func (s *MessageStore) initTables() error {
 			timestamp INTEGER NOT NULL,
 			is_from_me BOOLEAN NOT NULL,
 			is_group BOOLEAN NOT NULL,
-			is_read BOOLEAN NOT NULL DEFAULT 0
+			is_read BOOLEAN NOT NULL DEFAULT 0,
+			media_info TEXT NOT NULL DEFAULT ''
 		);`,
 		`CREATE TABLE IF NOT EXISTS mcp_chat_meta (
 			chat_jid TEXT PRIMARY KEY,
@@ -96,21 +136,21 @@ func (s *MessageStore) initTables() error {
 	return nil
 }
 
+const upsertMessageSQL = `INSERT INTO mcp_messages (
+	id, chat_jid, sender_jid, sender_name, text, timestamp, is_from_me, is_group, is_read, media_info
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+	text = CASE WHEN excluded.text != '' THEN excluded.text ELSE mcp_messages.text END,
+	sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE mcp_messages.sender_name END,
+	media_info = CASE WHEN excluded.media_info != '' THEN excluded.media_info ELSE mcp_messages.media_info END;`
+
 func (s *MessageStore) SaveMessage(msg *MessageRecord) error {
 	return s.SaveMessageWithMedia(msg, "")
 }
 
 func (s *MessageStore) SaveMessageWithMedia(msg *MessageRecord, mediaJSON string) error {
-	query := `INSERT INTO mcp_messages (
-		id, chat_jid, sender_jid, sender_name, text, timestamp, is_from_me, is_group, is_read, media_info
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	ON CONFLICT(id) DO UPDATE SET
-		text = CASE WHEN excluded.text != '' THEN excluded.text ELSE mcp_messages.text END,
-		sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE mcp_messages.sender_name END,
-		media_info = CASE WHEN excluded.media_info != '' THEN excluded.media_info ELSE mcp_messages.media_info END;`
-
 	isRead := msg.IsRead || msg.IsFromMe
-	_, err := s.db.Exec(query,
+	_, err := s.db.Exec(upsertMessageSQL,
 		msg.ID,
 		msg.ChatJID,
 		msg.SenderJID,
@@ -123,6 +163,46 @@ func (s *MessageStore) SaveMessageWithMedia(msg *MessageRecord, mediaJSON string
 		mediaJSON,
 	)
 	return err
+}
+
+func (s *MessageStore) SaveMessagesBatch(items []BatchMessage) error {
+	if len(items) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	stmt, err := tx.Prepare(upsertMessageSQL)
+	if err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	defer stmt.Close()
+
+	for _, item := range items {
+		msg := item.Record
+		if msg == nil {
+			continue
+		}
+		isRead := msg.IsRead || msg.IsFromMe
+		if _, err := stmt.Exec(
+			msg.ID,
+			msg.ChatJID,
+			msg.SenderJID,
+			msg.SenderName,
+			msg.Text,
+			msg.Timestamp.Unix(),
+			msg.IsFromMe,
+			msg.IsGroup,
+			isRead,
+			item.MediaJSON,
+		); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *MessageStore) GetOldestMessageForChat(aliases []string) (*MessageRecord, error) {
@@ -204,7 +284,52 @@ func (s *MessageStore) MarkMessageRead(msgID string) error {
 	return err
 }
 
+func (s *MessageStore) lookupLIDMappings(identifiers ...string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, raw := range identifiers {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if idx := strings.Index(id, "@"); idx != -1 {
+			id = id[:idx]
+		}
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+
+		rows, err := s.db.Query(
+			`SELECT lid, pn FROM whatsmeow_lid_map WHERE lid = ? OR pn = ?`,
+			id, id,
+		)
+		if err != nil {
+			continue
+		}
+		var pairs [][2]string
+		for rows.Next() {
+			var lid, pn sql.NullString
+			if err := rows.Scan(&lid, &pn); err == nil {
+				pairs = append(pairs, [2]string{lid.String, pn.String})
+			}
+		}
+		_ = rows.Close()
+
+		for _, p := range pairs {
+			if p[0] != "" {
+				out = append(out, p[0]+"@lid")
+			}
+			if p[1] != "" {
+				out = append(out, p[1]+"@s.whatsapp.net")
+			}
+		}
+	}
+	return out
+}
+
 // ResolveJIDAliases resolves a phone number, JID, @lid, or contact/group name to all known JID aliases.
+// Safe for SetMaxOpenConns(1): never issues nested queries while sql.Rows is open.
 func (s *MessageStore) ResolveJIDAliases(target string) []string {
 	clean := strings.TrimSpace(target)
 	if clean == "" {
@@ -223,80 +348,157 @@ func (s *MessageStore) ResolveJIDAliases(target string) []string {
 
 	addAlias(clean)
 
-	// Normalize 10-digit phone number
-	digits := storeNonDigits.ReplaceAllString(clean, "")
-	if len(digits) == 10 {
-		digits = "91" + digits
-	}
-	if len(digits) >= 10 && !strings.Contains(clean, "@g.us") {
-		addAlias(digits + "@s.whatsapp.net")
+	// Normalize numeric phone targets only (never turn @g.us / @lid / names into phone numbers)
+	var digits string
+	if isStorePhoneLike(clean) {
+		digits = normalizeStorePhone(clean)
+		if len(digits) >= 10 {
+			addAlias(digits + "@s.whatsapp.net")
+		}
+	} else if strings.HasSuffix(strings.ToLower(clean), "@s.whatsapp.net") {
+		userPart := strings.Split(clean, "@")[0]
+		digits = normalizeStorePhone(userPart)
+		if len(digits) >= 10 {
+			addAlias(digits + "@s.whatsapp.net")
+		}
 	}
 
 	// Resolve via whatsmeow_lid_map (lid <-> pn)
 	userPart := strings.Split(clean, "@")[0]
-	if digits != "" || userPart != "" {
-		rows, err := s.db.Query(
-			`SELECT lid, pn FROM whatsmeow_lid_map WHERE lid = ? OR pn = ? OR pn = ? OR lid = ?`,
-			userPart, userPart, digits, digits,
-		)
-		if err == nil {
-			defer rows.Close()
-			for rows.Next() {
-				var lid, pn sql.NullString
-				if err := rows.Scan(&lid, &pn); err == nil {
-					if lid.Valid && lid.String != "" {
-						addAlias(lid.String + "@lid")
-					}
-					if pn.Valid && pn.String != "" {
-						addAlias(pn.String + "@s.whatsapp.net")
-					}
-				}
-			}
-		}
+	for _, mapped := range s.lookupLIDMappings(userPart, digits) {
+		addAlias(mapped)
 	}
 
-	// If target looks like a contact or group name (not a JID), resolve from contacts and chat_meta
-	if !strings.Contains(clean, "@") {
-		pattern := "%" + clean + "%"
-		cRows, err := s.db.Query(
-			`SELECT their_jid FROM whatsmeow_contacts WHERE LOWER(full_name) LIKE LOWER(?) OR LOWER(push_name) LIKE LOWER(?) LIMIT 10`,
-			pattern, pattern,
-		)
-		if err == nil {
-			defer cRows.Close()
-			for cRows.Next() {
-				var jid string
-				if err := cRows.Scan(&jid); err == nil && jid != "" {
-					addAlias(jid)
-					// Also resolve lid <-> pn for matched contact
-					u := strings.Split(jid, "@")[0]
-					var mapped string
-					if err := s.db.QueryRow(`SELECT lid FROM whatsmeow_lid_map WHERE pn = ?`, u).Scan(&mapped); err == nil && mapped != "" {
-						addAlias(mapped + "@lid")
-					}
-					if err := s.db.QueryRow(`SELECT pn FROM whatsmeow_lid_map WHERE lid = ?`, u).Scan(&mapped); err == nil && mapped != "" {
-						addAlias(mapped + "@s.whatsapp.net")
-					}
-				}
-			}
+	// If target looks like a contact or group name (not a JID and not a phone number),
+	// prefer exact case-insensitive matches first before falling back to escaped substring LIKE.
+	if !strings.Contains(clean, "@") && !isStorePhoneLike(clean) {
+		exactJIDs := s.queryNameMatches(clean, true)
+		matchedJIDs := exactJIDs
+		if len(matchedJIDs) == 0 && len([]rune(clean)) >= 2 {
+			matchedJIDs = s.queryNameMatches(clean, false)
 		}
 
-		mRows, err := s.db.Query(
-			`SELECT chat_jid FROM mcp_chat_meta WHERE LOWER(chat_name) LIKE LOWER(?) LIMIT 10`,
-			pattern,
-		)
-		if err == nil {
-			defer mRows.Close()
-			for mRows.Next() {
-				var jid string
-				if err := mRows.Scan(&jid); err == nil {
-					addAlias(jid)
-				}
+		for _, jid := range matchedJIDs {
+			addAlias(jid)
+		}
+		// Close previous rows completely before querying whatsmeow_lid_map
+		if len(matchedJIDs) > 0 {
+			for _, mapped := range s.lookupLIDMappings(matchedJIDs...) {
+				addAlias(mapped)
 			}
 		}
 	}
 
 	return aliases
+}
+
+// ResolvePermissionTargets returns exact/canonical JIDs for guardrail checks.
+// Returns matched JIDs without letting substring group matches shadow exact private contacts.
+func (s *MessageStore) ResolvePermissionTargets(target string) []string {
+	clean := strings.TrimSpace(target)
+	if clean == "" {
+		return nil
+	}
+
+	// Direct JID or phone number: resolve lid <-> pn directly
+	if strings.Contains(clean, "@") || isStorePhoneLike(clean) {
+		return s.ResolveJIDAliases(clean)
+	}
+
+	// Name target: exact match takes strict precedence over partial match
+	exact := s.queryNameMatches(clean, true)
+	var base []string
+	if len(exact) > 0 {
+		base = exact
+	} else if len([]rune(clean)) >= 2 {
+		base = s.queryNameMatches(clean, false)
+	}
+
+	if len(base) == 0 {
+		return []string{clean}
+	}
+
+	seen := make(map[string]bool)
+	var out []string
+	add := func(j string) {
+		j = strings.TrimSpace(j)
+		if j != "" && !seen[j] {
+			seen[j] = true
+			out = append(out, j)
+		}
+	}
+	for _, j := range base {
+		add(j)
+	}
+	for _, mapped := range s.lookupLIDMappings(base...) {
+		add(mapped)
+	}
+	return out
+}
+
+func (s *MessageStore) queryNameMatches(clean string, exact bool) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(j string) {
+		j = strings.TrimSpace(j)
+		if j != "" && !seen[j] {
+			seen[j] = true
+			out = append(out, j)
+		}
+	}
+
+	var cRows *sql.Rows
+	var err error
+	if exact {
+		cRows, err = s.db.Query(
+			`SELECT their_jid FROM whatsmeow_contacts
+			 WHERE LOWER(full_name) = LOWER(?) OR LOWER(push_name) = LOWER(?)
+			 LIMIT 20`,
+			clean, clean,
+		)
+	} else {
+		pattern := "%" + escapeLike(clean) + "%"
+		cRows, err = s.db.Query(
+			`SELECT their_jid FROM whatsmeow_contacts
+			 WHERE LOWER(full_name) LIKE LOWER(?) ESCAPE '\' OR LOWER(push_name) LIKE LOWER(?) ESCAPE '\'
+			 LIMIT 10`,
+			pattern, pattern,
+		)
+	}
+	if err == nil {
+		for cRows.Next() {
+			var jid string
+			if scanErr := cRows.Scan(&jid); scanErr == nil {
+				add(jid)
+			}
+		}
+		_ = cRows.Close()
+	}
+
+	var mRows *sql.Rows
+	if exact {
+		mRows, err = s.db.Query(
+			`SELECT chat_jid FROM mcp_chat_meta WHERE LOWER(chat_name) = LOWER(?) LIMIT 20`,
+			clean,
+		)
+	} else {
+		pattern := "%" + escapeLike(clean) + "%"
+		mRows, err = s.db.Query(
+			`SELECT chat_jid FROM mcp_chat_meta WHERE LOWER(chat_name) LIKE LOWER(?) ESCAPE '\' LIMIT 10`,
+			pattern,
+		)
+	}
+	if err == nil {
+		for mRows.Next() {
+			var jid string
+			if scanErr := mRows.Scan(&jid); scanErr == nil {
+				add(jid)
+			}
+		}
+		_ = mRows.Close()
+	}
+
+	return out
 }
 
 func (s *MessageStore) GetChatMessages(target string, limit int, unreadOnly bool) ([]MessageRecord, error) {
@@ -305,14 +507,15 @@ func (s *MessageStore) GetChatMessages(target string, limit int, unreadOnly bool
 	}
 
 	aliases := s.ResolveJIDAliases(target)
+	records := make([]MessageRecord, 0)
 	if len(aliases) == 0 {
-		return nil, nil
+		return records, nil
 	}
 
 	placeholders := strings.Repeat("?,", len(aliases))
 	placeholders = placeholders[:len(placeholders)-1]
 
-	args := make([]interface{}, 0, len(aliases)*2+2)
+	args := make([]interface{}, 0, len(aliases)*2+1)
 	for _, a := range aliases {
 		args = append(args, a)
 	}
@@ -325,9 +528,10 @@ func (s *MessageStore) GetChatMessages(target string, limit int, unreadOnly bool
 		unreadFilter = " AND is_read = 0 AND is_from_me = 0"
 	}
 
+	// Only match sender_jid for 1-on-1 chats so querying a contact does not pull their messages from unrelated groups.
 	query := fmt.Sprintf(`SELECT id, chat_jid, sender_jid, sender_name, text, timestamp, is_from_me, is_group, is_read, (media_info != '') as has_media
 		FROM mcp_messages
-		WHERE (chat_jid IN (%s) OR sender_jid IN (%s))%s
+		WHERE (chat_jid IN (%s) OR (is_group = 0 AND sender_jid IN (%s)))%s
 		ORDER BY timestamp DESC LIMIT ?;`, placeholders, placeholders, unreadFilter)
 	args = append(args, limit)
 
@@ -337,7 +541,6 @@ func (s *MessageStore) GetChatMessages(target string, limit int, unreadOnly bool
 	}
 	defer rows.Close()
 
-	var records []MessageRecord
 	for rows.Next() {
 		var r MessageRecord
 		var ts int64
@@ -347,64 +550,135 @@ func (s *MessageStore) GetChatMessages(target string, limit int, unreadOnly bool
 		r.Timestamp = time.Unix(ts, 0)
 		records = append(records, r)
 	}
-	return records, nil
+	return records, rows.Err()
 }
 
 func (s *MessageStore) GetUnreadMessages(limit int) ([]MessageRecord, error) {
+	return s.GetUnreadMessagesFiltered(limit, nil)
+}
+
+// GetUnreadMessagesFiltered scans unread messages in pages (excluding status@broadcast and @newsletter)
+// and collects up to `limit` rows that pass allowFn, preventing post-LIMIT empty results.
+func (s *MessageStore) GetUnreadMessagesFiltered(limit int, allowFn func(chatJID string) bool) ([]MessageRecord, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
 
-	query := `SELECT id, chat_jid, sender_jid, sender_name, text, timestamp, is_from_me, is_group, is_read
-		FROM mcp_messages
-		WHERE is_read = 0 AND is_from_me = 0
-		ORDER BY timestamp DESC LIMIT ?;`
+	records := make([]MessageRecord, 0)
+	const batchSize = 200
+	const maxScan = 5000
 
-	rows, err := s.db.Query(query, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+	for offset := 0; offset < maxScan && len(records) < limit; offset += batchSize {
+		query := `SELECT id, chat_jid, sender_jid, sender_name, text, timestamp, is_from_me, is_group, is_read, (media_info != '') as has_media
+			FROM mcp_messages
+			WHERE is_read = 0 AND is_from_me = 0
+				AND chat_jid != 'status@broadcast'
+				AND chat_jid NOT LIKE '%@newsletter'
+			ORDER BY timestamp DESC LIMIT ? OFFSET ?;`
 
-	var records []MessageRecord
-	for rows.Next() {
-		var r MessageRecord
-		var ts int64
-		if err := rows.Scan(&r.ID, &r.ChatJID, &r.SenderJID, &r.SenderName, &r.Text, &ts, &r.IsFromMe, &r.IsGroup, &r.IsRead); err != nil {
+		rows, err := s.db.Query(query, batchSize, offset)
+		if err != nil {
 			return nil, err
 		}
-		r.Timestamp = time.Unix(ts, 0)
-		records = append(records, r)
+
+		var batch []MessageRecord
+		for rows.Next() {
+			var r MessageRecord
+			var ts int64
+			if err := rows.Scan(&r.ID, &r.ChatJID, &r.SenderJID, &r.SenderName, &r.Text, &ts, &r.IsFromMe, &r.IsGroup, &r.IsRead, &r.HasMedia); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			r.Timestamp = time.Unix(ts, 0)
+			batch = append(batch, r)
+		}
+		rowsErr := rows.Err()
+		_ = rows.Close()
+		if rowsErr != nil {
+			return nil, rowsErr
+		}
+		if len(batch) == 0 {
+			break
+		}
+
+		for _, r := range batch {
+			if allowFn == nil || allowFn(r.ChatJID) {
+				records = append(records, r)
+				if len(records) >= limit {
+					break
+				}
+			}
+		}
+		if len(batch) < batchSize {
+			break
+		}
 	}
+
 	return records, nil
 }
 
 func (s *MessageStore) SearchMessages(term string, limit int) ([]MessageRecord, error) {
+	return s.SearchMessagesFiltered(term, limit, nil)
+}
+
+// SearchMessagesFiltered searches message text safely (escaping LIKE wildcards, excluding status@broadcast/@newsletter)
+// and collects up to `limit` rows passing allowFn.
+func (s *MessageStore) SearchMessagesFiltered(term string, limit int, allowFn func(chatJID string) bool) ([]MessageRecord, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
 
-	query := `SELECT id, chat_jid, sender_jid, sender_name, text, timestamp, is_from_me, is_group, is_read
-		FROM mcp_messages 
-		WHERE text LIKE ?
-		ORDER BY timestamp DESC LIMIT ?;`
+	records := make([]MessageRecord, 0)
+	pattern := "%" + escapeLike(term) + "%"
+	const batchSize = 200
+	const maxScan = 5000
 
-	rows, err := s.db.Query(query, "%"+term+"%", limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+	for offset := 0; offset < maxScan && len(records) < limit; offset += batchSize {
+		query := `SELECT id, chat_jid, sender_jid, sender_name, text, timestamp, is_from_me, is_group, is_read, (media_info != '') as has_media
+			FROM mcp_messages
+			WHERE text LIKE ? ESCAPE '\'
+				AND chat_jid != 'status@broadcast'
+				AND chat_jid NOT LIKE '%@newsletter'
+			ORDER BY timestamp DESC LIMIT ? OFFSET ?;`
 
-	var records []MessageRecord
-	for rows.Next() {
-		var r MessageRecord
-		var ts int64
-		if err := rows.Scan(&r.ID, &r.ChatJID, &r.SenderJID, &r.SenderName, &r.Text, &ts, &r.IsFromMe, &r.IsGroup, &r.IsRead); err != nil {
+		rows, err := s.db.Query(query, pattern, batchSize, offset)
+		if err != nil {
 			return nil, err
 		}
-		r.Timestamp = time.Unix(ts, 0)
-		records = append(records, r)
+
+		var batch []MessageRecord
+		for rows.Next() {
+			var r MessageRecord
+			var ts int64
+			if err := rows.Scan(&r.ID, &r.ChatJID, &r.SenderJID, &r.SenderName, &r.Text, &ts, &r.IsFromMe, &r.IsGroup, &r.IsRead, &r.HasMedia); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			r.Timestamp = time.Unix(ts, 0)
+			batch = append(batch, r)
+		}
+		rowsErr := rows.Err()
+		_ = rows.Close()
+		if rowsErr != nil {
+			return nil, rowsErr
+		}
+		if len(batch) == 0 {
+			break
+		}
+
+		for _, r := range batch {
+			if allowFn == nil || allowFn(r.ChatJID) {
+				records = append(records, r)
+				if len(records) >= limit {
+					break
+				}
+			}
+		}
+		if len(batch) < batchSize {
+			break
+		}
 	}
+
 	return records, nil
 }
 
@@ -418,16 +692,22 @@ func (s *MessageStore) GetRecentChats(limit int, unreadOnly bool) ([]RecentChat,
 		unreadWhere = " AND (a.unread_cnt > 0 OR COALESCE(m.unread_count, 0) > 0)"
 	}
 
-	query := fmt.Sprintf(`WITH ranked AS (
+	query := fmt.Sprintf(`WITH filtered AS (
+			SELECT chat_jid, sender_name, text, timestamp, is_group, is_read, is_from_me
+			FROM mcp_messages
+			WHERE chat_jid != 'status@broadcast'
+				AND chat_jid NOT LIKE '%%@newsletter'
+		),
+		ranked AS (
 			SELECT chat_jid, sender_name, text, timestamp, is_group,
 				ROW_NUMBER() OVER (PARTITION BY chat_jid ORDER BY timestamp DESC) as rn
-			FROM mcp_messages
+			FROM filtered
 		),
 		agg AS (
 			SELECT chat_jid,
 				COUNT(*) as cnt,
 				SUM(CASE WHEN is_read = 0 AND is_from_me = 0 THEN 1 ELSE 0 END) as unread_cnt
-			FROM mcp_messages
+			FROM filtered
 			GROUP BY chat_jid
 		)
 		SELECT r.chat_jid,
@@ -450,7 +730,7 @@ func (s *MessageStore) GetRecentChats(limit int, unreadOnly bool) ([]RecentChat,
 	}
 	defer rows.Close()
 
-	var chats []RecentChat
+	chats := make([]RecentChat, 0)
 	for rows.Next() {
 		var c RecentChat
 		var ts int64
@@ -460,17 +740,17 @@ func (s *MessageStore) GetRecentChats(limit int, unreadOnly bool) ([]RecentChat,
 		c.LastTimestamp = time.Unix(ts, 0)
 		chats = append(chats, c)
 	}
-	return chats, nil
+	return chats, rows.Err()
 }
 
 func (s *MessageStore) GetTotalMessagesCount() (int, error) {
 	var count int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM mcp_messages;`).Scan(&count)
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM mcp_messages WHERE chat_jid != 'status@broadcast' AND chat_jid NOT LIKE '%@newsletter';`).Scan(&count)
 	return count, err
 }
 
 func (s *MessageStore) GetTotalUnreadCount() (int, error) {
 	var count int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM mcp_messages WHERE is_read = 0 AND is_from_me = 0;`).Scan(&count)
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM mcp_messages WHERE is_read = 0 AND is_from_me = 0 AND chat_jid != 'status@broadcast' AND chat_jid NOT LIKE '%@newsletter';`).Scan(&count)
 	return count, err
 }

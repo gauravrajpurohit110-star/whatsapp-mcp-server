@@ -4,19 +4,24 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 
 	"whatsapp-mcp/config"
-	"whatsapp-mcp/store"
 	"whatsapp-mcp/whatsapp"
 )
+
+const AppVersion = "1.3.0"
 
 type MCPOptions struct {
 	ClientMgr     *whatsapp.ClientManager
@@ -38,23 +43,67 @@ func getArgs(req mcp.CallToolRequest) map[string]interface{} {
 	return make(map[string]interface{})
 }
 
-func resolvePermTarget(opts *MCPOptions, target string) string {
-	aliases := opts.ClientMgr.MsgStore.ResolveJIDAliases(target)
-	for _, a := range aliases {
-		if strings.HasSuffix(a, "@g.us") {
-			return a
+// resolvePermTarget resolves a chat/contact/group target to a canonical JID for guardrail checks.
+// Fail-closed: if a name ambiguously matches both a private chat and a group, returns an error
+// so a substring group match can never bypass private-chat permission prompts.
+func resolvePermTarget(opts *MCPOptions, target string) (string, error) {
+	candidates := opts.ClientMgr.MsgStore.ResolvePermissionTargets(target)
+	if len(candidates) == 0 {
+		return target, nil
+	}
+
+	var groups, users, lids []string
+	seen := make(map[string]bool)
+	for _, a := range candidates {
+		if seen[a] {
+			continue
+		}
+		seen[a] = true
+		switch {
+		case strings.HasSuffix(a, "@g.us"):
+			groups = append(groups, a)
+		case strings.HasSuffix(a, "@s.whatsapp.net"):
+			users = append(users, a)
+		case strings.HasSuffix(a, "@lid"):
+			lids = append(lids, a)
 		}
 	}
+
+	// Ambiguous name matches both group(s) and private user(s): force caller to pass explicit JID
+	if len(groups) > 0 && (len(users) > 0 || len(lids) > 0) && !strings.Contains(target, "@") {
+		return "", fmt.Errorf("ambiguous target %q matches both group (%s) and private contact (%s); pass an explicit JID", target, groups[0], append(users, lids...)[0])
+	}
+	if len(users) > 0 {
+		return users[0], nil
+	}
+	if len(groups) > 0 {
+		return groups[0], nil
+	}
+	if len(lids) > 0 {
+		return lids[0], nil
+	}
+	return candidates[0], nil
+}
+
+// isReadAllowedResolved resolves @lid <-> @s.whatsapp.net aliases before checking the whitelist,
+// so pre-approved contacts whose messages arrive under @lid are properly recognized.
+func isReadAllowedResolved(opts *MCPOptions, chatJID string) bool {
+	if opts.Whitelist.IsReadAllowed(chatJID) {
+		return true
+	}
+	aliases := opts.ClientMgr.MsgStore.ResolvePermissionTargets(chatJID)
 	for _, a := range aliases {
-		if strings.HasSuffix(a, "@s.whatsapp.net") {
-			return a
+		if strings.HasSuffix(a, "@s.whatsapp.net") || strings.HasSuffix(a, "@g.us") {
+			if opts.Whitelist.IsReadAllowed(a) {
+				return true
+			}
 		}
 	}
-	return target
+	return false
 }
 
 func CreateServer(opts *MCPOptions) *server.MCPServer {
-	s := server.NewMCPServer("whatsapp-mcp", "1.2.0")
+	s := server.NewMCPServer("whatsapp-mcp", AppVersion)
 
 	// 1. Tool: get_whatsapp_status
 	statusTool := mcp.NewTool("get_whatsapp_status",
@@ -75,7 +124,7 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 	s.AddTool(sendTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args := getArgs(req)
 		recipient, ok := args["recipient"].(string)
-		if !ok || recipient == "" {
+		if !ok || strings.TrimSpace(recipient) == "" {
 			return mcp.NewToolResultError("missing required parameter: recipient"), nil
 		}
 		message, ok := args["message"].(string)
@@ -83,13 +132,16 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 			return mcp.NewToolResultError("missing required parameter: message"), nil
 		}
 
-		permTarget := resolvePermTarget(opts, recipient)
+		permTarget, err := resolvePermTarget(opts, recipient)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		allowed, reason := opts.Whitelist.CheckPermission("send_message", permTarget, message, opts.WhitelistPath)
 		if !allowed {
 			return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", reason)), nil
 		}
 
-		res, err := opts.ClientMgr.SendMessage(recipient, message)
+		res, err := opts.ClientMgr.SendMessage(permTarget, message)
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Failed to send message: %v", err)), nil
 		}
@@ -101,30 +153,33 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 	// 3. Tool: send_whatsapp_document
 	sendDocTool := mcp.NewTool("send_whatsapp_document",
 		mcp.WithDescription("Upload and send a local file/document to a WhatsApp contact or group. Enforces guardrail authorization."),
-		mcp.WithString("recipient", mcp.Required(), mcp.Description("Recipient 10-digit number, contact name, or group JID")),
-		mcp.WithString("file_path", mcp.Required(), mcp.Description("Absolute path to the local file to send")),
+		mcp.WithString("recipient", mcp.Required(), mcp.Description("Recipient phone number, contact name, or group JID")),
+		mcp.WithString("file_path", mcp.Required(), mcp.Description("Absolute path to the local file to send (max 100 MB)")),
 		mcp.WithString("caption", mcp.Description("Optional caption for the document")),
 	)
 	s.AddTool(sendDocTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args := getArgs(req)
 		recipient, ok := args["recipient"].(string)
-		if !ok || recipient == "" {
+		if !ok || strings.TrimSpace(recipient) == "" {
 			return mcp.NewToolResultError("missing required parameter: recipient"), nil
 		}
 		filePath, ok := args["file_path"].(string)
-		if !ok || filePath == "" {
+		if !ok || strings.TrimSpace(filePath) == "" {
 			return mcp.NewToolResultError("missing required parameter: file_path"), nil
 		}
 		caption, _ := args["caption"].(string)
 
 		preview := fmt.Sprintf("[Document: %s] %s", filePath, caption)
-		permTarget := resolvePermTarget(opts, recipient)
+		permTarget, err := resolvePermTarget(opts, recipient)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		allowed, reason := opts.Whitelist.CheckPermission("send_message", permTarget, preview, opts.WhitelistPath)
 		if !allowed {
 			return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", reason)), nil
 		}
 
-		res, err := opts.ClientMgr.SendDocument(recipient, filePath, caption)
+		res, err := opts.ClientMgr.SendDocument(permTarget, filePath, caption)
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Failed to send document: %v", err)), nil
 		}
@@ -136,17 +191,17 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 	// 3b. Tool: send_whatsapp_voice_message
 	sendVoiceTool := mcp.NewTool("send_whatsapp_voice_message",
 		mcp.WithDescription("Synthesize expressive speech using Gradium Phonon (optional custom voice via PHONON_VOICE_PATH) and send it as a native WhatsApp voice note (PTT). Supports expressive punctuation (!, ?, ..., —), numbers/times/dates, temperature (0.1-0.9), and multilingual mode (en, hi, etc.). Enforces guardrail authorization."),
-		mcp.WithString("recipient", mcp.Required(), mcp.Description("Recipient 10-digit number, contact name, or group JID")),
+		mcp.WithString("recipient", mcp.Required(), mcp.Description("Recipient phone number, contact name, or group JID")),
 		mcp.WithString("text", mcp.Required(), mcp.Description("Expressive text to synthesize into speech (use punctuation like !, ?, ..., — for natural prosody)")),
 		mcp.WithString("voice", mcp.Description("Optional voice name or .safetensors path (defaults to PHONON_VOICE_PATH env var or built-in voice)")),
 		mcp.WithNumber("temperature", mcp.Description("Expressiveness/variation 0.1-0.9 (default: 0.55; 0.3 calm, 0.7+ expressive)")),
 		mcp.WithNumber("duration_delta", mcp.Description("Optional speaking pace adjustment in seconds (e.g. -0.2 faster, +0.2 slower)")),
-		mcp.WithString("lang", mcp.Description("Language code: en, hi, fr, de, es, etc. (default: en; hi uses native phonon-40m-hi f32; other non-en use phonon-40m-multilingual)")),
+		mcp.WithString("lang", mcp.Description("Language code: en, hi, fr, de, es, etc. (default: en; hi uses native phonon-40m-hi; other non-en use phonon-40m-multilingual)")),
 	)
 	s.AddTool(sendVoiceTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args := getArgs(req)
 		recipient, ok := args["recipient"].(string)
-		if !ok || recipient == "" {
+		if !ok || strings.TrimSpace(recipient) == "" {
 			return mcp.NewToolResultError("missing required parameter: recipient"), nil
 		}
 		text, ok := args["text"].(string)
@@ -165,13 +220,16 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 		}
 
 		preview := fmt.Sprintf("[Voice Message] %s", text)
-		permTarget := resolvePermTarget(opts, recipient)
+		permTarget, err := resolvePermTarget(opts, recipient)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		allowed, reason := opts.Whitelist.CheckPermission("send_message", permTarget, preview, opts.WhitelistPath)
 		if !allowed {
 			return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", reason)), nil
 		}
 
-		res, err := opts.ClientMgr.SendVoiceMessage(recipient, text, voice, temperature, durationDelta, lang)
+		res, err := opts.ClientMgr.SendVoiceMessage(permTarget, text, voice, temperature, durationDelta, lang)
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Failed to send voice message: %v", err)), nil
 		}
@@ -190,7 +248,7 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 	s.AddTool(readTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args := getArgs(req)
 		chatTarget, ok := args["chat_jid"].(string)
-		if !ok || chatTarget == "" {
+		if !ok || strings.TrimSpace(chatTarget) == "" {
 			return mcp.NewToolResultError("missing required parameter: chat_jid"), nil
 		}
 
@@ -200,22 +258,25 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 		}
 		unreadOnly, _ := args["unread_only"].(bool)
 
-		// Resolve aliases so group names (e.g. "Project Team"), push names, and @lid map properly before guardrail check
-		permTarget := resolvePermTarget(opts, chatTarget)
+		// Resolve unambiguously so a substring group match can never shadow a private contact
+		permTarget, err := resolvePermTarget(opts, chatTarget)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 
 		allowed, reason := opts.Whitelist.CheckPermission("read_chat", permTarget, "", opts.WhitelistPath)
 		if !allowed {
 			return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", reason)), nil
 		}
 
-		messages, err := opts.ClientMgr.MsgStore.GetChatMessages(chatTarget, limit, unreadOnly)
+		messages, err := opts.ClientMgr.MsgStore.GetChatMessages(permTarget, limit, unreadOnly)
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Database error: %v", err)), nil
 		}
 
 		resp := map[string]interface{}{
 			"success":     true,
-			"chat":        chatTarget,
+			"chat":        permTarget,
 			"unread_only": unreadOnly,
 			"count":       len(messages),
 			"messages":    messages,
@@ -226,7 +287,7 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 
 	// 5. Tool: get_unread_messages
 	unreadTool := mcp.NewTool("get_unread_messages",
-		mcp.WithDescription("Returns unread incoming WhatsApp messages across groups and pre-approved private chats."),
+		mcp.WithDescription("Returns unread incoming WhatsApp messages across groups and pre-approved private chats (excludes status updates and newsletters)."),
 		mcp.WithNumber("limit", mcp.Description("Max unread messages to return (default: 50, max: 200)")),
 	)
 	s.AddTool(unreadTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -236,16 +297,11 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 			limit = int(l)
 		}
 
-		raw, err := opts.ClientMgr.MsgStore.GetUnreadMessages(limit)
+		filtered, err := opts.ClientMgr.MsgStore.GetUnreadMessagesFiltered(limit, func(chatJID string) bool {
+			return isReadAllowedResolved(opts, chatJID)
+		})
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Database error: %v", err)), nil
-		}
-
-		var filtered []store.MessageRecord
-		for _, m := range raw {
-			if opts.Whitelist.IsReadAllowed(m.ChatJID) {
-				filtered = append(filtered, m)
-			}
 		}
 
 		resp := map[string]interface{}{
@@ -275,16 +331,11 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 			limit = int(l)
 		}
 
-		raw, err := opts.ClientMgr.MsgStore.SearchMessages(query, limit)
+		filtered, err := opts.ClientMgr.MsgStore.SearchMessagesFiltered(query, limit, func(chatJID string) bool {
+			return isReadAllowedResolved(opts, chatJID)
+		})
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Search error: %v", err)), nil
-		}
-
-		var filtered []store.MessageRecord
-		for _, m := range raw {
-			if opts.Whitelist.IsReadAllowed(m.ChatJID) {
-				filtered = append(filtered, m)
-			}
 		}
 
 		resp := map[string]interface{}{
@@ -316,7 +367,7 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 		}
 
 		for i := range chats {
-			if !opts.Whitelist.IsReadAllowed(chats[i].ChatJID) {
+			if !isReadAllowedResolved(opts, chats[i].ChatJID) {
 				chats[i].LastMessage = "[Private chat - approval required]"
 			}
 		}
@@ -336,8 +387,8 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 
 	// 9. Tool: update_whitelist_contact
 	updateTool := mcp.NewTool("update_whitelist_contact",
-		mcp.WithDescription("Update or add contact/group permissions (always_allow_read, always_allow_send) in whitelist.json."),
-		mcp.WithString("phone_number", mcp.Required(), mcp.Description("10-digit/international phone number or group JID")),
+		mcp.WithDescription("Update or add contact/group permissions (always_allow_read, always_allow_send) in whitelist.json. Granting new permissions requires live user confirmation."),
+		mcp.WithString("phone_number", mcp.Required(), mcp.Description("Phone number with country code or group JID")),
 		mcp.WithString("name", mcp.Description("Contact or group display name")),
 		mcp.WithBoolean("always_allow_read", mcp.Description("Whether AI is authorized to read messages")),
 		mcp.WithBoolean("always_allow_send", mcp.Description("Whether AI is authorized to send messages")),
@@ -345,7 +396,7 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 	s.AddTool(updateTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args := getArgs(req)
 		phone, ok := args["phone_number"].(string)
-		if !ok || phone == "" {
+		if !ok || strings.TrimSpace(phone) == "" {
 			return mcp.NewToolResultError("missing required parameter: phone_number"), nil
 		}
 
@@ -359,8 +410,20 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 			allowSend = &as
 		}
 
+		// Prevent AI / prompt injection from silently granting permanent access without user approval
+		granting := (allowRead != nil && *allowRead) || (allowSend != nil && *allowSend)
+		if granting {
+			preview := fmt.Sprintf("always_allow_read=%v, always_allow_send=%v", ptrBoolStr(allowRead), ptrBoolStr(allowSend))
+			allowed, reason := opts.Whitelist.CheckPermission("update_whitelist", phone, preview, "")
+			if !allowed {
+				return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", reason)), nil
+			}
+		}
+
 		updated := opts.Whitelist.UpdateContact(phone, name, allowRead, allowSend)
-		_ = opts.Whitelist.Save(opts.WhitelistPath)
+		if err := opts.Whitelist.Save(opts.WhitelistPath); err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("Failed saving whitelist: %v", err)), nil
+		}
 
 		resp := map[string]interface{}{
 			"success": true,
@@ -391,7 +454,7 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 	s.AddTool(participantsTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args := getArgs(req)
 		group, ok := args["group"].(string)
-		if !ok || group == "" {
+		if !ok || strings.TrimSpace(group) == "" {
 			return mcp.NewToolResultError("missing required parameter: group"), nil
 		}
 		detail, err := opts.ClientMgr.GetGroupParticipants(ctx, group)
@@ -411,7 +474,7 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 	s.AddTool(syncTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args := getArgs(req)
 		chatTarget, ok := args["chat_jid"].(string)
-		if !ok || chatTarget == "" {
+		if !ok || strings.TrimSpace(chatTarget) == "" {
 			return mcp.NewToolResultError("missing required parameter: chat_jid"), nil
 		}
 		count := 50
@@ -419,13 +482,16 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 			count = int(c)
 		}
 
-		permTarget := resolvePermTarget(opts, chatTarget)
+		permTarget, err := resolvePermTarget(opts, chatTarget)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		allowed, reason := opts.Whitelist.CheckPermission("read_chat", permTarget, "", opts.WhitelistPath)
 		if !allowed {
 			return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", reason)), nil
 		}
 
-		res, err := opts.ClientMgr.RequestChatHistory(ctx, chatTarget, count)
+		res, err := opts.ClientMgr.RequestChatHistory(ctx, permTarget, count)
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("History sync failed: %v", err)), nil
 		}
@@ -442,7 +508,7 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 	s.AddTool(downloadTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args := getArgs(req)
 		msgID, ok := args["message_id"].(string)
-		if !ok || msgID == "" {
+		if !ok || strings.TrimSpace(msgID) == "" {
 			return mcp.NewToolResultError("missing required parameter: message_id"), nil
 		}
 		saveDir, _ := args["save_dir"].(string)
@@ -452,7 +518,10 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 			return mcp.NewToolResultError(fmt.Sprintf("Message not found: %v", err)), nil
 		}
 
-		permTarget := resolvePermTarget(opts, mediaRec.ChatJID)
+		permTarget, err := resolvePermTarget(opts, mediaRec.ChatJID)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		allowed, reason := opts.Whitelist.CheckPermission("read_chat", permTarget, "", opts.WhitelistPath)
 		if !allowed {
 			return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", reason)), nil
@@ -469,30 +538,104 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 	return s
 }
 
+func ptrBoolStr(b *bool) string {
+	if b == nil {
+		return "unchanged"
+	}
+	if *b {
+		return "true"
+	}
+	return "false"
+}
+
+type authFailureLimiter struct {
+	mu       sync.Mutex
+	failures map[string][]time.Time
+}
+
+func (l *authFailureLimiter) isBlocked(ip string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	cutoff := time.Now().Add(-1 * time.Minute)
+	entries := l.failures[ip]
+	var kept []time.Time
+	for _, t := range entries {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) == 0 {
+		delete(l.failures, ip)
+		return false
+	}
+	l.failures[ip] = kept
+	return len(kept) >= 20
+}
+
+func (l *authFailureLimiter) recordFailure(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.failures) > 1000 {
+		l.failures = make(map[string][]time.Time)
+	}
+	l.failures[ip] = append(l.failures[ip], time.Now())
+}
+
+func isLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func RunStdio(s *server.MCPServer) error {
 	return server.ServeStdio(s)
 }
 
 func RunHTTP(s *server.MCPServer, addr string, bearerToken string) error {
+	return RunHTTPWithContext(context.Background(), s, addr, bearerToken)
+}
+
+func RunHTTPWithContext(ctx context.Context, s *server.MCPServer, addr string, bearerToken string) error {
+	if !isLoopbackAddr(addr) {
+		fmt.Fprintf(os.Stderr, "WARNING: Binding HTTP server to non-loopback address %s without TLS. Place behind an HTTPS reverse proxy!\n", addr)
+	}
+
 	sseServer := server.NewSSEServer(s)
 	streamServer := server.NewStreamableHTTPServer(s)
+	limiter := &authFailureLimiter{failures: make(map[string][]time.Time)}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"status":"ok","service":"whatsapp-mcp"}`))
+		_, _ = w.Write([]byte(`{"status":"ok","service":"whatsapp-mcp","version":"` + AppVersion + `"}`))
 	})
 	mux.Handle("/mcp", streamServer)
 	mux.Handle("/mcp/", streamServer)
 	mux.Handle("/", sseServer)
 
 	protected := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		if r.URL.Path == "/health" {
-			// Behind a reverse proxy / HTTPS tunnel (localhost.run, cloudflared, etc.),
-		// normalize Host after Bearer token auth so mcp-go localhost protection accepts tunneled requests.
-		r.Host = addr
-		mux.ServeHTTP(w, r)
+			mux.ServeHTTP(w, r)
+			return
+		}
+
+		clientIP := r.RemoteAddr
+		if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+			clientIP = host
+		}
+		if limiter.isBlocked(clientIP) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"rate_limited","message":"Too many failed auth attempts"}`))
 			return
 		}
 
@@ -505,20 +648,44 @@ func RunHTTP(s *server.MCPServer, addr string, bearerToken string) error {
 		}
 
 		if provided == "" || subtle.ConstantTimeCompare([]byte(provided), []byte(bearerToken)) != 1 {
+			limiter.recordFailure(clientIP)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = w.Write([]byte(`{"error":"unauthorized","message":"Valid Bearer token required"}`))
 			return
 		}
 
-		// Behind a reverse proxy / HTTPS tunnel (localhost.run, cloudflared, etc.),
-		// normalize Host after Bearer token auth so mcp-go localhost protection accepts tunneled requests.
+		// Behind a reverse proxy / HTTPS tunnel, normalize Host after Bearer token auth
+		// so mcp-go localhost protection accepts tunneled requests.
 		r.Host = addr
 		mux.ServeHTTP(w, r)
 	})
 
-	fmt.Fprintf(os.Stderr, "WhatsApp MCP HTTP/SSE server listening on http://%s (Endpoints: /sse, /mcp)\n", addr)
-	return http.ListenAndServe(addr, protected)
+	httpServer := &http.Server{
+		Addr:              addr,
+		Handler:           protected,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		fmt.Fprintf(os.Stderr, "WhatsApp MCP HTTP/SSE server listening on http://%s (Endpoints: /sse, /mcp, /health)\n", addr)
+		err := httpServer.ListenAndServe()
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return httpServer.Shutdown(shutdownCtx)
+	}
 }
 
 func RunStdioWithIO(ctx context.Context, s *server.MCPServer, in io.Reader, out io.Writer) error {

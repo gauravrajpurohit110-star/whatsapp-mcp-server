@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type ContactPermission struct {
@@ -25,14 +26,61 @@ type WhitelistConfig struct {
 	mu                 sync.RWMutex
 }
 
-var nonDigitsRegex = regexp.MustCompile(`\D`)
+var (
+	nonDigitsRegex = regexp.MustCompile(`\D`)
+	popupMu        sync.Mutex
+)
 
+// NormalizePhone strips non-digits and prepends a default country code to 10-digit local numbers.
+// Set WHATSAPP_DEFAULT_COUNTRY_CODE="" to disable automatic prefixing, or e.g. "1" / "44" / "91".
 func NormalizePhone(phone string) string {
 	clean := nonDigitsRegex.ReplaceAllString(phone, "")
 	if len(clean) == 10 {
-		clean = "91" + clean
+		cc := "91"
+		if envCC, ok := os.LookupEnv("WHATSAPP_DEFAULT_COUNTRY_CODE"); ok {
+			cc = nonDigitsRegex.ReplaceAllString(envCC, "")
+		}
+		if cc != "" {
+			clean = cc + clean
+		}
 	}
 	return clean
+}
+
+func isSpecialJID(target string) bool {
+	lower := strings.ToLower(strings.TrimSpace(target))
+	return strings.HasSuffix(lower, "@g.us") ||
+		strings.HasSuffix(lower, "@newsletter") ||
+		lower == "status@broadcast" ||
+		strings.HasSuffix(lower, "@broadcast")
+}
+
+func isGroupJID(target string) bool {
+	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(target)), "@g.us")
+}
+
+func isLIDJID(target string) bool {
+	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(target)), "@lid")
+}
+
+func isPhoneLike(target string) bool {
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" || isSpecialJID(trimmed) || isLIDJID(trimmed) {
+		return false
+	}
+	// Strip optional @s.whatsapp.net suffix
+	if idx := strings.Index(strings.ToLower(trimmed), "@s.whatsapp.net"); idx != -1 {
+		trimmed = trimmed[:idx]
+	} else if strings.Contains(trimmed, "@") {
+		return false
+	}
+	// Require every character to be a digit or common phone punctuation
+	for _, r := range trimmed {
+		if (r < '0' || r > '9') && r != '+' && r != '-' && r != ' ' && r != '(' && r != ')' {
+			return false
+		}
+	}
+	return len(nonDigitsRegex.ReplaceAllString(trimmed, "")) >= 7
 }
 
 func LoadWhitelist(path string) (*WhitelistConfig, error) {
@@ -69,24 +117,45 @@ func (w *WhitelistConfig) Save(path string) error {
 	}
 
 	tmpFile := path + ".tmp"
-	if err := os.WriteFile(tmpFile, data, 0644); err != nil {
+	if err := os.WriteFile(tmpFile, data, 0600); err != nil {
 		return err
 	}
-	return os.Rename(tmpFile, path)
-}
 
-func isGroupJID(target string) bool {
-	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(target)), "@g.us")
+	var renameErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if renameErr = os.Rename(tmpFile, path); renameErr == nil {
+			return nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	_ = os.Remove(tmpFile)
+	return renameErr
 }
 
 func (w *WhitelistConfig) findContactLocked(target string) (string, *ContactPermission) {
-	cleanTarget := NormalizePhone(target)
-	lowerTarget := strings.ToLower(strings.TrimSpace(target))
+	trimmed := strings.TrimSpace(target)
+	lowerTarget := strings.ToLower(trimmed)
+	cleanTarget := ""
+	if isPhoneLike(trimmed) {
+		cleanTarget = NormalizePhone(trimmed)
+	}
+
+	// Exact key / normalized phone match first
+	if info, ok := w.Contacts[trimmed]; ok {
+		infCopy := info
+		return trimmed, &infCopy
+	}
+	if cleanTarget != "" {
+		if info, ok := w.Contacts[cleanTarget]; ok {
+			infCopy := info
+			return cleanTarget, &infCopy
+		}
+	}
 
 	for key, info := range w.Contacts {
-		if strings.EqualFold(key, strings.TrimSpace(target)) ||
+		if strings.EqualFold(key, trimmed) ||
 			(cleanTarget != "" && len(cleanTarget) >= 10 && key == cleanTarget) ||
-			(lowerTarget != "" && strings.EqualFold(info.Name, lowerTarget)) {
+			(lowerTarget != "" && info.Name != "" && strings.EqualFold(info.Name, lowerTarget)) {
 			infCopy := info
 			return key, &infCopy
 		}
@@ -108,9 +177,10 @@ func (w *WhitelistConfig) IsReadAllowed(target string) bool {
 	return info != nil && info.AlwaysAllowRead
 }
 
-// CheckPermission enforces strict guardrails for read_chat and send_message.
+// CheckPermission enforces strict guardrails for read_chat, send_message, and update_whitelist.
 // - Group reads are allowed if AllowAllGroupsRead is true.
 // - Private 1-on-1 reads and all sends require AlwaysAllow* or interactive user approval.
+// - update_whitelist always requires interactive user approval (cannot self-grant).
 func (w *WhitelistConfig) CheckPermission(action string, target string, preview string, whitelistPath string) (bool, string) {
 	w.mu.RLock()
 	isGroup := isGroupJID(target)
@@ -143,12 +213,15 @@ func (w *WhitelistConfig) CheckPermission(action string, target string, preview 
 	case "once":
 		return true, "Permission granted for this request only (Allow Once)."
 	case "always":
+		if action == "update_whitelist" {
+			return true, "Whitelist permission change approved by user."
+		}
 		storeKey := matchedKey
 		if storeKey == "" {
-			if isGroup {
+			if isSpecialJID(target) || isLIDJID(target) {
 				storeKey = strings.TrimSpace(target)
-			} else if d := NormalizePhone(target); len(d) >= 10 {
-				storeKey = d
+			} else if isPhoneLike(target) {
+				storeKey = NormalizePhone(target)
 			} else {
 				storeKey = strings.TrimSpace(target)
 			}
@@ -175,10 +248,8 @@ func (w *WhitelistConfig) UpdateContact(key, name string, allowRead, allowSend *
 	defer w.mu.Unlock()
 
 	storeKey := strings.TrimSpace(key)
-	if !isGroupJID(storeKey) {
-		if cleanPhone := NormalizePhone(storeKey); len(cleanPhone) >= 10 {
-			storeKey = cleanPhone
-		}
+	if isPhoneLike(storeKey) {
+		storeKey = NormalizePhone(storeKey)
 	}
 
 	cur, exists := w.Contacts[storeKey]
@@ -204,54 +275,116 @@ func (w *WhitelistConfig) UpdateContact(key, name string, allowRead, allowSend *
 	return cur
 }
 
+func truncateRunes(s string, maxRunes int) (string, bool) {
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s, false
+	}
+	runes := []rune(s)
+	return string(runes[:maxRunes]), true
+}
+
 func promptGuardrailPopup(action, name, target, preview string) string {
 	if runtime.GOOS != "windows" {
 		return "deny"
 	}
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("WHATSAPP_MCP_HEADLESS"))); v == "1" || v == "true" || v == "yes" {
+		return "deny"
+	}
 
-	escapePS := func(s string) string {
-		s = strings.ReplaceAll(s, "'", "''")
-		s = strings.ReplaceAll(s, "\r", " ")
-		s = strings.ReplaceAll(s, "\n", " ")
-		if len(s) > 300 {
-			s = s[:297] + "..."
+	popupMu.Lock()
+	defer popupMu.Unlock()
+
+	escapePS := func(s string, maxRunes int) string {
+		s = strings.ReplaceAll(s, "\r\n", "\n")
+		s = strings.ReplaceAll(s, "\r", "\n")
+		total := utf8.RuneCountInString(s)
+		trimmed, cut := truncateRunes(s, maxRunes)
+		if cut {
+			trimmed = fmt.Sprintf("%s\n\n[TRUNCATED: showing %d of %d chars]", trimmed, maxRunes, total)
 		}
-		return s
+		trimmed = strings.ReplaceAll(trimmed, "'", "''")
+		return trimmed
 	}
 
 	actionDesc := "READ private 1-on-1 messages from:"
 	if action == "send_message" {
 		actionDesc = "SEND a WhatsApp message to:"
+	} else if action == "update_whitelist" {
+		actionDesc = "GRANT permanent AI whitelist permissions for:"
 	}
 
+	formHeight := 165
+	btnY := 95
 	previewBlock := ""
-	if action == "send_message" && preview != "" {
+	if preview != "" && (action == "send_message" || action == "update_whitelist") {
+		formHeight = 315
+		btnY = 235
+		previewLabel := "Message Preview:"
+		if action == "update_whitelist" {
+			previewLabel = "Requested Permission Change:"
+		}
+		// Keep single-quoted PowerShell literal safe by joining newlines outside quotes
+		psPreview := strings.ReplaceAll(escapePS(preview, 2000), "\n", "' + [Environment]::NewLine + '")
 		previewBlock = fmt.Sprintf(`
 $lblPrev = New-Object System.Windows.Forms.Label
-$lblPrev.Text = 'Message Preview:'
+$lblPrev.Text = '%s'
 $lblPrev.ForeColor = [System.Drawing.Color]::FromArgb(186,194,222)
-$lblPrev.Location = New-Object System.Drawing.Point(20,95)
+$lblPrev.Location = New-Object System.Drawing.Point(20,96)
 $lblPrev.AutoSize = $true
 $form.Controls.Add($lblPrev)
 
 $txtPrev = New-Object System.Windows.Forms.TextBox
 $txtPrev.Multiline = $true
 $txtPrev.ReadOnly = $true
+$txtPrev.ScrollBars = 'Vertical'
+$txtPrev.WordWrap = $true
 $txtPrev.Text = '%s'
 $txtPrev.BackColor = [System.Drawing.Color]::FromArgb(17,17,27)
 $txtPrev.ForeColor = [System.Drawing.Color]::FromArgb(245,224,220)
 $txtPrev.Location = New-Object System.Drawing.Point(20,118)
-$txtPrev.Size = New-Object System.Drawing.Size(420,75)
+$txtPrev.Size = New-Object System.Drawing.Size(440,105)
 $form.Controls.Add($txtPrev)
-`, escapePS(preview))
+`, previewLabel, psPreview)
 	}
+
+	allowButtons := fmt.Sprintf(`
+$btnOnce = New-Object System.Windows.Forms.Button
+$btnOnce.Text = 'Allow Once'
+$btnOnce.BackColor = [System.Drawing.Color]::FromArgb(137,180,250)
+$btnOnce.Location = New-Object System.Drawing.Point(20,%d)
+$btnOnce.Size = New-Object System.Drawing.Size(110,32)
+$btnOnce.Add_Click({ $script:res = 'once'; $form.Close() })
+$form.Controls.Add($btnOnce)
+
+$btnAlways = New-Object System.Windows.Forms.Button
+$btnAlways.Text = 'Always Allow'
+$btnAlways.BackColor = [System.Drawing.Color]::FromArgb(166,227,161)
+$btnAlways.Location = New-Object System.Drawing.Point(145,%d)
+$btnAlways.Size = New-Object System.Drawing.Size(120,32)
+$btnAlways.Add_Click({ $script:res = 'always'; $form.Close() })
+$form.Controls.Add($btnAlways)
+`, btnY, btnY)
+	if action == "update_whitelist" {
+		allowButtons = fmt.Sprintf(`
+$btnAlways = New-Object System.Windows.Forms.Button
+$btnAlways.Text = 'Approve Change'
+$btnAlways.BackColor = [System.Drawing.Color]::FromArgb(166,227,161)
+$btnAlways.Location = New-Object System.Drawing.Point(20,%d)
+$btnAlways.Size = New-Object System.Drawing.Size(140,32)
+$btnAlways.Add_Click({ $script:res = 'always'; $form.Close() })
+$form.Controls.Add($btnAlways)
+`, btnY)
+	}
+
+	safeName := strings.ReplaceAll(escapePS(name, 120), "\n", " ")
+	safeTarget := strings.ReplaceAll(escapePS(target, 120), "\n", " ")
 
 	psScript := fmt.Sprintf(`
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'WhatsApp AI Guardrail Authorization'
-$form.Size = New-Object System.Drawing.Size(480,275)
+$form.Size = New-Object System.Drawing.Size(500,%d)
 $form.StartPosition = 'CenterScreen'
 $form.TopMost = $true
 $form.FormBorderStyle = 'FixedDialog'
@@ -264,50 +397,36 @@ $lblAct.Text = '%s'
 $lblAct.ForeColor = [System.Drawing.Color]::FromArgb(205,214,244)
 $lblAct.Font = New-Object System.Drawing.Font('Segoe UI',10)
 $lblAct.Location = New-Object System.Drawing.Point(20,18)
-$lblAct.AutoSize = $true
+$lblAct.Size = New-Object System.Drawing.Size(440,24)
 $form.Controls.Add($lblAct)
 
 $lblTarget = New-Object System.Windows.Forms.Label
 $lblTarget.Text = '%s (%s)'
 $lblTarget.ForeColor = [System.Drawing.Color]::FromArgb(166,227,161)
-$lblTarget.Font = New-Object System.Drawing.Font('Segoe UI',11,[System.Drawing.FontStyle]::Bold)
+$lblTarget.Font = New-Object System.Drawing.Font('Segoe UI',10,[System.Drawing.FontStyle]::Bold)
 $lblTarget.Location = New-Object System.Drawing.Point(20,46)
-$lblTarget.AutoSize = $true
+$lblTarget.Size = New-Object System.Drawing.Size(440,42)
 $form.Controls.Add($lblTarget)
 %s
 $script:res = 'deny'
-$btnOnce = New-Object System.Windows.Forms.Button
-$btnOnce.Text = 'Allow Once'
-$btnOnce.BackColor = [System.Drawing.Color]::FromArgb(137,180,250)
-$btnOnce.Location = New-Object System.Drawing.Point(20,200)
-$btnOnce.Size = New-Object System.Drawing.Size(110,32)
-$btnOnce.Add_Click({ $script:res = 'once'; $form.Close() })
-$form.Controls.Add($btnOnce)
-
-$btnAlways = New-Object System.Windows.Forms.Button
-$btnAlways.Text = 'Always Allow'
-$btnAlways.BackColor = [System.Drawing.Color]::FromArgb(166,227,161)
-$btnAlways.Location = New-Object System.Drawing.Point(145,200)
-$btnAlways.Size = New-Object System.Drawing.Size(120,32)
-$btnAlways.Add_Click({ $script:res = 'always'; $form.Close() })
-$form.Controls.Add($btnAlways)
-
+%s
 $btnDeny = New-Object System.Windows.Forms.Button
 $btnDeny.Text = 'Deny'
 $btnDeny.BackColor = [System.Drawing.Color]::FromArgb(243,139,168)
-$btnDeny.Location = New-Object System.Drawing.Point(340,200)
+$btnDeny.Location = New-Object System.Drawing.Point(360,%d)
 $btnDeny.Size = New-Object System.Drawing.Size(100,32)
 $btnDeny.Add_Click({ $script:res = 'deny'; $form.Close() })
 $form.Controls.Add($btnDeny)
 
 [void]$form.ShowDialog()
 Write-Output $script:res
-`, escapePS(actionDesc), escapePS(name), escapePS(target), previewBlock)
+`, formHeight, escapePS(actionDesc, 100), safeName, safeTarget, previewBlock, allowButtons, btnY)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", psScript)
+	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", psScript)
+	hideConsoleWindow(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return "deny"

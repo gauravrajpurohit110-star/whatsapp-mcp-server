@@ -19,9 +19,15 @@ import (
 	"whatsapp-mcp/whatsapp"
 )
 
-var (
-	version = "1.0.0"
-)
+func waitForConnection(clientMgr *whatsapp.ClientManager, timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if clientMgr.WAClient != nil && clientMgr.WAClient.IsConnected() {
+			return
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
 
 func main() {
 	exeDir, _ := os.Executable()
@@ -41,7 +47,7 @@ func main() {
 	flag.Parse()
 
 	if *showVersion {
-		fmt.Printf("whatsapp-mcp version %s\n", version)
+		fmt.Printf("whatsapp-mcp version %s\n", server.AppVersion)
 		os.Exit(0)
 	}
 
@@ -56,7 +62,13 @@ func main() {
 	// Load whitelist permissions
 	wl, err := config.LoadWhitelist(*whitelistPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: failed loading whitelist: %v. Using defaults.\n", err)
+		fmt.Fprintf(os.Stderr, "Warning: failed loading whitelist: %v. Failing closed (no pre-approved access).\n", err)
+		if wl == nil {
+			wl = &config.WhitelistConfig{
+				AllowAllGroupsRead: false,
+				Contacts:           make(map[string]config.ContactPermission),
+			}
+		}
 	}
 
 	// Initialize WhatsApp Client Manager
@@ -68,11 +80,14 @@ func main() {
 	defer clientMgr.Close()
 
 	if *listGroups {
-		time.Sleep(2 * time.Second)
-		ctx := context.Background()
+		waitForConnection(clientMgr, 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
 		groups, err := clientMgr.ListGroups(ctx)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error listing groups: %v\n", err)
+			cancel()
+			clientMgr.Close()
 			os.Exit(1)
 		}
 		data, _ := json.MarshalIndent(groups, "", "  ")
@@ -81,11 +96,14 @@ func main() {
 	}
 
 	if *getGroup != "" {
-		time.Sleep(2 * time.Second)
-		ctx := context.Background()
+		waitForConnection(clientMgr, 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
 		detail, err := clientMgr.GetGroupParticipants(ctx, *getGroup)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error getting group: %v\n", err)
+			cancel()
+			clientMgr.Close()
 			os.Exit(1)
 		}
 		data, _ := json.MarshalIndent(detail, "", "  ")
@@ -109,7 +127,7 @@ func main() {
 		WhitelistPath: *whitelistPath,
 	})
 
-	// Handle graceful shutdown in background
+	// Graceful shutdown: cancel context so transports drain cleanly and defers execute
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -118,8 +136,9 @@ func main() {
 	go func() {
 		<-sigChan
 		cancel()
-		clientMgr.Close()
-		os.Exit(0)
+		time.AfterFunc(5*time.Second, func() {
+			os.Exit(1)
+		})
 	}()
 
 	// Run MCP over HTTP/SSE if --http is specified, otherwise Stdio
@@ -135,22 +154,26 @@ func main() {
 			}
 			if token == "" {
 				buf := make([]byte, 24)
-				_, _ = rand.Read(buf)
+				if _, err := rand.Read(buf); err != nil {
+					fmt.Fprintf(os.Stderr, "Failed generating bearer token: %v\n", err)
+					os.Exit(1)
+				}
 				token = "wmcp_" + hex.EncodeToString(buf)
-				_ = os.WriteFile(tokenPath, []byte(token+"\n"), 0600)
+				if err := os.WriteFile(tokenPath, []byte(token+"\n"), 0600); err != nil {
+					fmt.Fprintf(os.Stderr, "Warning: failed persisting bearer token to %s: %v\n", tokenPath, err)
+				}
 			}
 		}
 		fmt.Fprintf(os.Stderr, "Bearer Token: %s\n", token)
-		if err := server.RunHTTP(mcpServer, *httpAddr, token); err != nil {
+		if err := server.RunHTTPWithContext(ctx, mcpServer, *httpAddr, token); err != nil {
 			fmt.Fprintf(os.Stderr, "MCP HTTP server exited with error: %v\n", err)
-			os.Exit(1)
+			return
 		}
 		return
 	}
 
 	// Run MCP over standard I/O (Stdio) using the preserved JSON-RPC stdout
-	if err := server.RunStdioWithIO(ctx, mcpServer, os.Stdin, mcpOut); err != nil {
+	if err := server.RunStdioWithIO(ctx, mcpServer, os.Stdin, mcpOut); err != nil && ctx.Err() == nil {
 		fmt.Fprintf(os.Stderr, "MCP server exited with error: %v\n", err)
-		os.Exit(1)
 	}
 }

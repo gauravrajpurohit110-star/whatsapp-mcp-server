@@ -35,13 +35,14 @@ import (
 )
 
 type ClientManager struct {
-	WAClient     *whatsmeow.Client
-	Container    *sqlstore.Container
-	DB           *sql.DB
-	MsgStore     *mcpStore.MessageStore
-	Connected    bool
-	DBPath       string
-	mu           sync.RWMutex
+	WAClient      *whatsmeow.Client
+	Container     *sqlstore.Container
+	DB            *sql.DB
+	MsgStore      *mcpStore.MessageStore
+	Connected     bool
+	DBPath        string
+	mu            sync.RWMutex
+	historySyncCh chan string
 }
 
 type SendResult struct {
@@ -53,6 +54,7 @@ type SendResult struct {
 
 type StatusInfo struct {
 	Connected      bool    `json:"connected"`
+	LoggedIn       bool    `json:"logged_in"`
 	UserJID        string  `json:"user_jid,omitempty"`
 	Phone          string  `json:"phone,omitempty"`
 	DatabasePath   string  `json:"database_path"`
@@ -61,6 +63,23 @@ type StatusInfo struct {
 	UnreadMessages int     `json:"unread_messages"`
 	ContactsCount  int     `json:"contacts_count"`
 	Engine         string  `json:"engine"`
+}
+
+var (
+	dsnPathEscaper = strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23")
+	likeEscaper    = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+)
+
+func shouldIgnoreChat(chatJID string) bool {
+	lower := strings.ToLower(strings.TrimSpace(chatJID))
+	if lower == "status@broadcast" || strings.HasSuffix(lower, "@broadcast") {
+		return true
+	}
+	if strings.HasSuffix(lower, "@newsletter") {
+		v := strings.ToLower(strings.TrimSpace(os.Getenv("WHATSAPP_INCLUDE_NEWSLETTERS")))
+		return v != "1" && v != "true" && v != "yes"
+	}
+	return false
 }
 
 type stderrLogger struct{ mod string }
@@ -75,12 +94,13 @@ func (l stderrLogger) Sub(mod string) waLog.Logger            { return stderrLog
 
 func NewClientManager(dbPath string, enableQR bool) (*ClientManager, error) {
 	absPath, err := filepath.Abs(dbPath)
-	if err == nil {
-		_ = os.Chdir(filepath.Dir(absPath))
-		dbPath = filepath.Base(absPath)
+	if err != nil {
+		absPath = dbPath
 	}
+	qrPath := filepath.Join(filepath.Dir(absPath), "whatsapp_qr.png")
 
-	dsn := fmt.Sprintf("file:%s?_foreign_keys=on&_journal_mode=WAL&_busy_timeout=5000&_synchronous=NORMAL", filepath.ToSlash(dbPath))
+	dsnPath := dsnPathEscaper.Replace(filepath.ToSlash(absPath))
+	dsn := fmt.Sprintf("file:%s?_foreign_keys=on&_journal_mode=WAL&_busy_timeout=5000&_synchronous=NORMAL", dsnPath)
 	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed opening sqlite database: %w", err)
@@ -89,21 +109,22 @@ func NewClientManager(dbPath string, enableQR bool) (*ClientManager, error) {
 
 	msgStore, err := mcpStore.NewMessageStore(db)
 	if err != nil {
+		_ = db.Close()
 		return nil, fmt.Errorf("failed initializing message store: %w", err)
 	}
 
 	ctx := context.Background()
 	logger := stderrLogger{mod: "WhatsApp"}
-	container, err := sqlstore.New(ctx, "sqlite3", dsn, logger)
-	if err != nil {
-		return nil, fmt.Errorf("failed creating sqlstore: %w", err)
-	}
+	// Share the single WAL + busy_timeout DB pool between MsgStore and whatsmeow sqlstore
+	container := sqlstore.NewWithDB(db, "sqlite3", logger)
 	if err := container.Upgrade(ctx); err != nil {
+		_ = db.Close()
 		return nil, fmt.Errorf("failed upgrading sqlstore: %w", err)
 	}
 
 	deviceStore, err := container.GetFirstDevice(ctx)
 	if err != nil {
+		_ = db.Close()
 		return nil, fmt.Errorf("failed getting device store: %w", err)
 	}
 
@@ -115,11 +136,12 @@ func NewClientManager(dbPath string, enableQR bool) (*ClientManager, error) {
 	client := whatsmeow.NewClient(deviceStore, logger)
 
 	mgr := &ClientManager{
-		WAClient:  client,
-		Container: container,
-		DB:        db,
-		MsgStore:  msgStore,
-		DBPath:    dbPath,
+		WAClient:      client,
+		Container:     container,
+		DB:            db,
+		MsgStore:      msgStore,
+		DBPath:        absPath,
+		historySyncCh: make(chan string, 16),
 	}
 
 	client.AddEventHandler(mgr.handleEvent)
@@ -130,6 +152,7 @@ func NewClientManager(dbPath string, enableQR bool) (*ClientManager, error) {
 			qrChan, _ := client.GetQRChannel(context.Background())
 			err = client.Connect()
 			if err != nil {
+				_ = db.Close()
 				return nil, fmt.Errorf("failed connecting for QR: %w", err)
 			}
 			go func() {
@@ -137,18 +160,20 @@ func NewClientManager(dbPath string, enableQR bool) (*ClientManager, error) {
 					if evt.Event == "code" {
 						fmt.Fprintln(os.Stderr, "\nScan this QR code in WhatsApp to link your account:")
 						qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stderr)
-						_ = qrcode.WriteFile(evt.Code, qrcode.Medium, 256, "whatsapp_qr.png")
-						fmt.Fprintln(os.Stderr, "QR code also saved to whatsapp_qr.png")
+						_ = qrcode.WriteFile(evt.Code, qrcode.Medium, 256, qrPath)
+						fmt.Fprintf(os.Stderr, "QR code also saved to %s\n", qrPath)
 					} else {
 						fmt.Fprintf(os.Stderr, "QR Event: %s\n", evt.Event)
 					}
 				}
 			}()
 		} else {
+			_ = db.Close()
 			return nil, fmt.Errorf("whatsapp device is not paired. Run with --pair-qr flag first")
 		}
 	} else {
 		if err := client.Connect(); err != nil {
+			_ = db.Close()
 			return nil, fmt.Errorf("failed connecting to whatsapp: %w", err)
 		}
 	}
@@ -162,22 +187,43 @@ func (m *ClientManager) handleEvent(rawEvt interface{}) {
 		m.mu.Lock()
 		m.Connected = true
 		m.mu.Unlock()
-		fmt.Fprintln(os.Stderr, "? WhatsApp connected successfully!")
+		fmt.Fprintln(os.Stderr, "WhatsApp connected successfully!")
 
 	case *events.Disconnected:
 		m.mu.Lock()
 		m.Connected = false
 		m.mu.Unlock()
-		fmt.Fprintln(os.Stderr, "?? WhatsApp disconnected. Auto-reconnecting...")
+		fmt.Fprintln(os.Stderr, "WhatsApp disconnected. Auto-reconnecting...")
+
+	case *events.LoggedOut:
+		m.mu.Lock()
+		m.Connected = false
+		m.mu.Unlock()
+		fmt.Fprintf(os.Stderr, "WhatsApp session logged out (reason: %v). Re-pair using --pair-qr.\n", evt.Reason)
+
+	case *events.StreamReplaced:
+		m.mu.Lock()
+		m.Connected = false
+		m.mu.Unlock()
+		fmt.Fprintln(os.Stderr, "WhatsApp stream replaced by another connection (stop duplicate instances).")
+
+	case *events.TemporaryBan:
+		m.mu.Lock()
+		m.Connected = false
+		m.mu.Unlock()
+		fmt.Fprintf(os.Stderr, "WhatsApp temporary ban event (code: %v, expire: %v).\n", evt.Code, evt.Expire)
 
 	case *events.Message:
+		chatJID := evt.Info.Chat.ToNonAD().String()
+		if shouldIgnoreChat(chatJID) {
+			return
+		}
 		text := extractMessageText(evt.Message)
 		if text == "" {
 			return
 		}
 
 		senderJID := evt.Info.Sender.ToNonAD().String()
-		chatJID := evt.Info.Chat.ToNonAD().String()
 		senderName := evt.Info.PushName
 		if senderName == "" {
 			senderName = senderJID
@@ -229,6 +275,9 @@ func (m *ClientManager) handleHistorySync(evt *events.HistorySync) {
 		if parsed, err := types.ParseJID(rawChatID); err == nil {
 			chatJIDStr = parsed.ToNonAD().String()
 		}
+		if shouldIgnoreChat(chatJIDStr) {
+			continue
+		}
 
 		isGroup := strings.HasSuffix(chatJIDStr, "@g.us")
 		chatName := conv.GetName()
@@ -238,11 +287,12 @@ func (m *ClientManager) handleHistorySync(evt *events.HistorySync) {
 		unreadCount := int(conv.GetUnreadCount())
 		_ = m.MsgStore.UpsertChatMeta(chatJIDStr, chatName, unreadCount, isGroup)
 
-		type histItem struct {
-			rec   *mcpStore.MessageRecord
-			media string
+		myJID := ""
+		if m.WAClient != nil && m.WAClient.Store != nil && m.WAClient.Store.ID != nil {
+			myJID = m.WAClient.Store.ID.ToNonAD().String()
 		}
-		var records []histItem
+
+		var records []mcpStore.BatchMessage
 		for _, histMsg := range conv.GetMessages() {
 			webMsg := histMsg.GetMessage()
 			if webMsg == nil || webMsg.GetKey() == nil {
@@ -266,6 +316,8 @@ func (m *ClientManager) handleHistorySync(evt *events.HistorySync) {
 				} else {
 					senderJID = p
 				}
+			} else if fromMe && myJID != "" {
+				senderJID = myJID
 			}
 
 			senderName := webMsg.GetPushName()
@@ -278,8 +330,8 @@ func (m *ClientManager) handleHistorySync(evt *events.HistorySync) {
 			}
 
 			ts := time.Unix(int64(webMsg.GetMessageTimestamp()), 0)
-			records = append(records, histItem{
-				rec: &mcpStore.MessageRecord{
+			records = append(records, mcpStore.BatchMessage{
+				Record: &mcpStore.MessageRecord{
 					ID:         msgID,
 					ChatJID:    chatJIDStr,
 					SenderJID:  senderJID,
@@ -290,47 +342,84 @@ func (m *ClientManager) handleHistorySync(evt *events.HistorySync) {
 					IsGroup:    isGroup,
 					IsRead:     true,
 				},
-				media: extractMediaInfoJSON(webMsg.GetMessage()),
+				MediaJSON: extractMediaInfoJSON(webMsg.GetMessage()),
 			})
 		}
 
 		// Sort newest first so we can mark the latest `unreadCount` incoming messages as unread
 		sort.Slice(records, func(i, j int) bool {
-			return records[i].rec.Timestamp.After(records[j].rec.Timestamp)
+			return records[i].Record.Timestamp.After(records[j].Record.Timestamp)
 		})
 
 		remainingUnread := unreadCount
-		for _, item := range records {
-			if remainingUnread > 0 && !item.rec.IsFromMe {
-				item.rec.IsRead = false
+		for i := range records {
+			if remainingUnread > 0 && !records[i].Record.IsFromMe {
+				records[i].Record.IsRead = false
 				remainingUnread--
 			}
-			_ = m.MsgStore.SaveMessageWithMedia(item.rec, item.media)
+		}
+		_ = m.MsgStore.SaveMessagesBatch(records)
+
+		select {
+		case m.historySyncCh <- chatJIDStr:
+		default:
 		}
 	}
 }
 
-func extractMessageText(msg *waE2E.Message) string {
+func unwrapMessage(msg *waE2E.Message) (*waE2E.Message, bool) {
+	isViewOnce := false
+	cur := msg
+	for i := 0; i < 5 && cur != nil; i++ {
+		switch {
+		case cur.EphemeralMessage != nil && cur.EphemeralMessage.Message != nil:
+			cur = cur.EphemeralMessage.Message
+		case cur.ViewOnceMessage != nil && cur.ViewOnceMessage.Message != nil:
+			isViewOnce = true
+			cur = cur.ViewOnceMessage.Message
+		case cur.ViewOnceMessageV2 != nil && cur.ViewOnceMessageV2.Message != nil:
+			isViewOnce = true
+			cur = cur.ViewOnceMessageV2.Message
+		case cur.ViewOnceMessageV2Extension != nil && cur.ViewOnceMessageV2Extension.Message != nil:
+			isViewOnce = true
+			cur = cur.ViewOnceMessageV2Extension.Message
+		case cur.DocumentWithCaptionMessage != nil && cur.DocumentWithCaptionMessage.Message != nil:
+			cur = cur.DocumentWithCaptionMessage.Message
+		case cur.EditedMessage != nil && cur.EditedMessage.Message != nil:
+			cur = cur.EditedMessage.Message
+		default:
+			return cur, isViewOnce
+		}
+	}
+	return cur, isViewOnce
+}
+
+func extractMessageText(raw *waE2E.Message) string {
+	msg, isViewOnce := unwrapMessage(raw)
 	if msg == nil {
 		return ""
 	}
-	if msg.Conversation != nil && *msg.Conversation != "" {
-		return *msg.Conversation
+	voPrefix := ""
+	if isViewOnce {
+		voPrefix = "[ViewOnce] "
 	}
-	if msg.ExtendedTextMessage != nil && msg.ExtendedTextMessage.Text != nil {
-		return *msg.ExtendedTextMessage.Text
+	if msg.Conversation != nil && *msg.Conversation != "" {
+		return voPrefix + *msg.Conversation
+	}
+	if msg.ExtendedTextMessage != nil && msg.ExtendedTextMessage.Text != nil && *msg.ExtendedTextMessage.Text != "" {
+		return voPrefix + *msg.ExtendedTextMessage.Text
 	}
 	if msg.ImageMessage != nil {
 		if msg.ImageMessage.Caption != nil && *msg.ImageMessage.Caption != "" {
-			return "[Image] " + *msg.ImageMessage.Caption
+			return voPrefix + "[Image] " + *msg.ImageMessage.Caption
 		}
-		return "[Image]"
+		return voPrefix + "[Image]"
 	}
 	if msg.VideoMessage != nil {
 		if msg.VideoMessage.Caption != nil && *msg.VideoMessage.Caption != "" {
-			return "[Video] " + *msg.VideoMessage.Caption
+			return voPrefix + "[Video] " + *msg.VideoMessage.Caption
 		}
-		return "[Video]"
+		return voPrefix + "[Video]"
 	}
 	if msg.DocumentMessage != nil {
 		name := msg.DocumentMessage.GetFileName()
@@ -339,21 +428,33 @@ func extractMessageText(msg *waE2E.Message) string {
 			prefix = fmt.Sprintf("[Document: %s]", name)
 		}
 		if msg.DocumentMessage.Caption != nil && *msg.DocumentMessage.Caption != "" {
-			return prefix + " " + *msg.DocumentMessage.Caption
+			return voPrefix + prefix + " " + *msg.DocumentMessage.Caption
 		}
-		return prefix
+		return voPrefix + prefix
 	}
 	if msg.AudioMessage != nil {
-		return "[Audio]"
+		return voPrefix + "[Audio]"
 	}
 	if msg.StickerMessage != nil {
-		return "[Sticker]"
+		return voPrefix + "[Sticker]"
 	}
 	if msg.ContactMessage != nil {
-		return "[Contact: " + msg.ContactMessage.GetDisplayName() + "]"
+		return voPrefix + "[Contact: " + msg.ContactMessage.GetDisplayName() + "]"
 	}
 	if msg.LocationMessage != nil {
-		return "[Location]"
+		return voPrefix + "[Location]"
+	}
+	if msg.PollCreationMessage != nil && msg.PollCreationMessage.GetName() != "" {
+		return "[Poll] " + msg.PollCreationMessage.GetName()
+	}
+	if msg.PollCreationMessageV3 != nil && msg.PollCreationMessageV3.GetName() != "" {
+		return "[Poll] " + msg.PollCreationMessageV3.GetName()
+	}
+	if msg.ButtonsMessage != nil && msg.ButtonsMessage.GetContentText() != "" {
+		return msg.ButtonsMessage.GetContentText()
+	}
+	if msg.ListMessage != nil && msg.ListMessage.GetDescription() != "" {
+		return msg.ListMessage.GetDescription()
 	}
 	return ""
 }
@@ -379,10 +480,10 @@ func (m *ClientManager) ParseJID(target string) (types.JID, error) {
 		clean, clean,
 	).Scan(&jidStr)
 	if err == sql.ErrNoRows {
-		pattern := "%" + clean + "%"
+		pattern := "%" + likeEscaper.Replace(clean) + "%"
 		err = m.DB.QueryRow(
 			`SELECT their_jid FROM whatsmeow_contacts
-			 WHERE LOWER(full_name) LIKE LOWER(?) OR LOWER(push_name) LIKE LOWER(?)
+			 WHERE LOWER(full_name) LIKE LOWER(?) ESCAPE '\' OR LOWER(push_name) LIKE LOWER(?) ESCAPE '\'
 			 ORDER BY CASE WHEN their_jid LIKE '%@s.whatsapp.net' THEN 0 ELSE 1 END
 			 LIMIT 1`,
 			pattern, pattern,
@@ -456,11 +557,42 @@ func (m *ClientManager) SendMessage(recipient string, text string) (*SendResult,
 	return m.recordAndBuildResult(targetJID, resp, text), nil
 }
 
+const maxMediaBytes int64 = 100 * 1024 * 1024 // 100 MB
+
+func isSensitiveFile(filePath string) bool {
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("WHATSAPP_ALLOW_SENSITIVE_SEND"))); v == "1" || v == "true" {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(filePath))
+	switch base {
+	case ".mcp_token", "whitelist.json", "neonize_session.sqlite3", "neonize_session.sqlite3-wal", "neonize_session.sqlite3-shm", "id_rsa", "id_ed25519", "id_ecdsa", "credentials.json":
+		return true
+	}
+	if strings.HasPrefix(base, ".env") || strings.HasSuffix(base, ".pem") || strings.HasSuffix(base, ".key") || strings.HasSuffix(base, ".sqlite3") {
+		return true
+	}
+	return false
+}
+
 // SendDocument uploads a local file and sends it as a WhatsApp document message.
 func (m *ClientManager) SendDocument(recipient string, filePath string, caption string) (*SendResult, error) {
 	if err := m.ensureConnected(); err != nil {
 		return nil, err
 	}
+	if isSensitiveFile(filePath) {
+		return nil, fmt.Errorf("blocked sending sensitive credential/session file: %s", filepath.Base(filePath))
+	}
+	fi, err := os.Stat(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed accessing file %s: %w", filePath, err)
+	}
+	if fi.IsDir() {
+		return nil, fmt.Errorf("path %s is a directory, not a file", filePath)
+	}
+	if fi.Size() > maxMediaBytes {
+		return nil, fmt.Errorf("file exceeds 100 MB WhatsApp limit (%d bytes)", fi.Size())
+	}
+
 	targetJID, err := m.ParseJID(recipient)
 	if err != nil {
 		return nil, err
@@ -552,21 +684,22 @@ func parseWavDurationAndWaveform(wavBytes []byte) (uint32, []byte) {
 		bitsPerSample = 16
 	}
 
-	// Find 'data' chunk
-	offset := 12
+	// Find 'data' chunk safely using int64 arithmetic to prevent overflow on malformed WAV headers
+	offset := int64(12)
+	wavLen := int64(len(wavBytes))
 	var pcm []byte
-	for offset+8 <= len(wavBytes) {
+	for offset+8 <= wavLen {
 		chunkID := string(wavBytes[offset : offset+4])
-		chunkSize := int(binary.LittleEndian.Uint32(wavBytes[offset+4 : offset+8]))
+		chunkSize := int64(binary.LittleEndian.Uint32(wavBytes[offset+4 : offset+8]))
 		if chunkID == "data" {
 			end := offset + 8 + chunkSize
-			if end > len(wavBytes) {
-				end = len(wavBytes)
+			if end > wavLen || end < offset+8 {
+				end = wavLen
 			}
 			pcm = wavBytes[offset+8 : end]
 			break
 		}
-		if chunkSize <= 0 {
+		if chunkSize <= 0 || offset+8+chunkSize > wavLen {
 			break
 		}
 		offset += 8 + chunkSize
@@ -617,6 +750,9 @@ func parseWavDurationAndWaveform(wavBytes []byte) (uint32, []byte) {
 // SendVoiceMessage synthesizes expressive speech using Gradium Phonon (ptts.exe) with a custom voice
 // and sends it as a native WhatsApp PTT voice message (.ogg Opus).
 func (m *ClientManager) SendVoiceMessage(recipient string, text string, voice string, temperature float64, durationDelta float64, lang string) (*SendResult, error) {
+	if err := m.ensureConnected(); err != nil {
+		return nil, err
+	}
 	targetJID, err := m.ParseJID(recipient)
 	if err != nil {
 		return nil, err
@@ -761,17 +897,24 @@ func (m *ClientManager) GetStatus() StatusInfo {
 	connected := m.Connected
 	m.mu.RUnlock()
 
+	liveConnected := connected && m.WAClient != nil && m.WAClient.IsConnected()
+	loggedIn := m.WAClient != nil && m.WAClient.IsLoggedIn()
+
 	userJID := ""
 	phone := ""
-	if m.WAClient.Store.ID != nil {
+	if m.WAClient != nil && m.WAClient.Store != nil && m.WAClient.Store.ID != nil {
 		userJID = m.WAClient.Store.ID.ToNonAD().String()
 		phone = m.WAClient.Store.ID.User
 	}
 
-	var dbSizeMB float64 = 0
+	var totalBytes int64
 	if fi, err := os.Stat(m.DBPath); err == nil {
-		dbSizeMB = float64(fi.Size()) / (1024 * 1024)
+		totalBytes += fi.Size()
 	}
+	if fi, err := os.Stat(m.DBPath + "-wal"); err == nil {
+		totalBytes += fi.Size()
+	}
+	dbSizeMB := float64(totalBytes) / (1024 * 1024)
 
 	contactsCount := 0
 	_ = m.DB.QueryRow(`SELECT COUNT(*) FROM whatsmeow_contacts;`).Scan(&contactsCount)
@@ -780,7 +923,8 @@ func (m *ClientManager) GetStatus() StatusInfo {
 	unreadMsgs, _ := m.MsgStore.GetTotalUnreadCount()
 
 	return StatusInfo{
-		Connected:      connected,
+		Connected:      liveConnected,
+		LoggedIn:       loggedIn,
 		UserJID:        userJID,
 		Phone:          phone,
 		DatabasePath:   m.DBPath,
@@ -825,11 +969,14 @@ type GroupDetail struct {
 }
 
 func (m *ClientManager) ListGroups(ctx context.Context) ([]GroupSummary, error) {
+	if err := m.ensureConnected(); err != nil {
+		return nil, err
+	}
 	groups, err := m.WAClient.GetJoinedGroups(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var res []GroupSummary
+	res := make([]GroupSummary, 0, len(groups))
 	for _, g := range groups {
 		res = append(res, GroupSummary{
 			JID:              g.JID.String(),
@@ -842,6 +989,9 @@ func (m *ClientManager) ListGroups(ctx context.Context) ([]GroupSummary, error) 
 }
 
 func (m *ClientManager) GetGroupParticipants(ctx context.Context, target string) (*GroupDetail, error) {
+	if err := m.ensureConnected(); err != nil {
+		return nil, err
+	}
 	var targetJID types.JID
 	if strings.Contains(target, "@g.us") {
 		var err error
@@ -857,10 +1007,19 @@ func (m *ClientManager) GetGroupParticipants(ctx context.Context, target string)
 		found := false
 		lowerTarget := strings.ToLower(strings.TrimSpace(target))
 		for _, g := range groups {
-			if strings.Contains(strings.ToLower(g.GroupName.Name), lowerTarget) || strings.EqualFold(g.GroupName.Name, target) {
+			if strings.EqualFold(g.GroupName.Name, target) {
 				targetJID = g.JID
 				found = true
 				break
+			}
+		}
+		if !found {
+			for _, g := range groups {
+				if strings.Contains(strings.ToLower(g.GroupName.Name), lowerTarget) {
+					targetJID = g.JID
+					found = true
+					break
+				}
 			}
 		}
 		if !found {
@@ -873,27 +1032,59 @@ func (m *ClientManager) GetGroupParticipants(ctx context.Context, target string)
 		return nil, fmt.Errorf("failed fetching group info: %w", err)
 	}
 
+	// Preload contacts and LID map in 2 queries instead of N+1 LIKE table scans
+	type contactNames struct{ push, full string }
+	contactByUser := make(map[string]contactNames)
+	if cRows, cErr := m.DB.QueryContext(ctx, `SELECT their_jid, push_name, full_name FROM whatsmeow_contacts`); cErr == nil {
+		for cRows.Next() {
+			var jid string
+			var push, full sql.NullString
+			if scanErr := cRows.Scan(&jid, &push, &full); scanErr == nil {
+				u := strings.Split(jid, "@")[0]
+				contactByUser[u] = contactNames{push: push.String, full: full.String}
+			}
+		}
+		_ = cRows.Close()
+	}
+
+	lidToPN := make(map[string]string)
+	if lRows, lErr := m.DB.QueryContext(ctx, `SELECT lid, pn FROM whatsmeow_lid_map`); lErr == nil {
+		for lRows.Next() {
+			var lid, pn sql.NullString
+			if scanErr := lRows.Scan(&lid, &pn); scanErr == nil && lid.String != "" && pn.String != "" {
+				lidToPN[lid.String] = pn.String
+			}
+		}
+		_ = lRows.Close()
+	}
+
 	detail := &GroupDetail{
-		JID:        info.JID.String(),
-		Name:       info.GroupName.Name,
-		Topic:      info.GroupTopic.Topic,
-		TotalCount: len(info.Participants),
+		JID:          info.JID.String(),
+		Name:         info.GroupName.Name,
+		Topic:        info.GroupTopic.Topic,
+		Participants: make([]ParticipantInfo, 0, len(info.Participants)),
+		TotalCount:   len(info.Participants),
 	}
 
 	for _, p := range info.Participants {
-		phone := p.JID.User
+		user := p.JID.User
+		phone := user
+		if mappedPN, ok := lidToPN[user]; ok && mappedPN != "" {
+			phone = mappedPN
+		}
 		pushName := p.DisplayName
 		fullName := ""
 
-		var dbPush, dbFull sql.NullString
-		err := m.DB.QueryRowContext(ctx, "SELECT push_name, full_name FROM whatsmeow_contacts WHERE their_jid LIKE ?", "%"+phone+"%").Scan(&dbPush, &dbFull)
-		if err == nil {
-			if pushName == "" && dbPush.Valid {
-				pushName = dbPush.String
+		if c, ok := contactByUser[phone]; ok {
+			if pushName == "" {
+				pushName = c.push
 			}
-			if dbFull.Valid {
-				fullName = dbFull.String
+			fullName = c.full
+		} else if c, ok := contactByUser[user]; ok {
+			if pushName == "" {
+				pushName = c.push
 			}
+			fullName = c.full
 		}
 
 		detail.Participants = append(detail.Participants, ParticipantInfo{
@@ -919,7 +1110,8 @@ type StoredMediaInfo struct {
 	FileName      string `json:"file_name,omitempty"`
 }
 
-func extractMediaInfoJSON(msg *waE2E.Message) string {
+func extractMediaInfoJSON(raw *waE2E.Message) string {
+	msg, _ := unwrapMessage(raw)
 	if msg == nil {
 		return ""
 	}
@@ -978,6 +1170,9 @@ func extractMediaInfoJSON(msg *waE2E.Message) string {
 
 // RequestChatHistory triggers an on-demand history sync for a single chat using its oldest stored message as anchor.
 func (m *ClientManager) RequestChatHistory(ctx context.Context, target string, count int) (map[string]interface{}, error) {
+	if err := m.ensureConnected(); err != nil {
+		return nil, err
+	}
 	if count <= 0 || count > 500 {
 		count = 50
 	}
@@ -1001,17 +1196,50 @@ func (m *ClientManager) RequestChatHistory(ctx context.Context, target string, c
 		Timestamp: oldest.Timestamp,
 	}
 
+	// Drain any stale notifications before requesting fresh history
+	for {
+		select {
+		case <-m.historySyncCh:
+		default:
+			goto drained
+		}
+	}
+drained:
+
 	reqMsg := m.WAClient.BuildHistorySyncRequest(msgInfo, count)
 	if _, err := m.WAClient.SendPeerMessage(ctx, reqMsg); err != nil {
 		return nil, fmt.Errorf("failed sending on-demand history sync request: %w", err)
 	}
 
-	// Wait briefly for the phone to push the on-demand HistorySync batch
-	time.Sleep(4 * time.Second)
+	// Wait for the matching HistorySync event (up to 10s) instead of a blind sleep
+	synced := false
+	aliasSet := make(map[string]bool, len(aliases)+1)
+	aliasSet[chatJID.ToNonAD().String()] = true
+	for _, a := range aliases {
+		aliasSet[a] = true
+	}
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+waitLoop:
+	for {
+		select {
+		case gotChat := <-m.historySyncCh:
+			if aliasSet[gotChat] {
+				synced = true
+				break waitLoop
+			}
+		case <-timer.C:
+			break waitLoop
+		case <-ctx.Done():
+			break waitLoop
+		}
+	}
+
 	updated, _ := m.MsgStore.GetChatMessages(target, count, false)
 
 	return map[string]interface{}{
 		"success":        true,
+		"synced_event":   synced,
 		"chat_jid":       chatJID.String(),
 		"anchor_msg_id":  oldest.ID,
 		"anchor_time":    oldest.Timestamp,
@@ -1020,8 +1248,34 @@ func (m *ClientManager) RequestChatHistory(ctx context.Context, target string, c
 	}, nil
 }
 
+var invalidWinFileChars = strings.NewReplacer(
+	"<", "_", ">", "_", ":", "_", `"`, "_",
+	"/", "_", `\`, "_", "|", "_", "?", "_", "*", "_",
+)
+
+func sanitizeFileName(name string) string {
+	base := filepath.Base(strings.TrimSpace(name))
+	base = invalidWinFileChars.Replace(base)
+	base = strings.TrimRight(base, ". ")
+	if base == "" || base == "." || base == ".." {
+		return "file.bin"
+	}
+	// Prefix Windows reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9)
+	stem := strings.ToUpper(strings.TrimSuffix(base, filepath.Ext(base)))
+	switch stem {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		base = "_" + base
+	}
+	return base
+}
+
 // DownloadMedia decrypts and saves an attached file/image/video/audio from a stored message.
 func (m *ClientManager) DownloadMedia(ctx context.Context, msgID string, saveDir string) (map[string]interface{}, error) {
+	if err := m.ensureConnected(); err != nil {
+		return nil, err
+	}
 	rec, err := m.MsgStore.GetMediaInfo(msgID)
 	if err != nil {
 		return nil, fmt.Errorf("message '%s' not found: %w", msgID, err)
@@ -1033,6 +1287,9 @@ func (m *ClientManager) DownloadMedia(ctx context.Context, msgID string, saveDir
 	var info StoredMediaInfo
 	if err := json.Unmarshal([]byte(rec.MediaJSON), &info); err != nil {
 		return nil, fmt.Errorf("corrupt media metadata: %w", err)
+	}
+	if int64(info.FileLength) > maxMediaBytes {
+		return nil, fmt.Errorf("media exceeds 100 MB download safety cap (%d bytes)", info.FileLength)
 	}
 
 	var downloadable whatsmeow.DownloadableMessage
@@ -1094,9 +1351,9 @@ func (m *ClientManager) DownloadMedia(ctx context.Context, msgID string, saveDir
 		if exts, _ := mime.ExtensionsByType(info.Mimetype); len(exts) > 0 {
 			ext = exts[0]
 		}
-		fileName = fmt.Sprintf("%s_%s%s", info.Type, msgID, ext)
+		fileName = sanitizeFileName(fmt.Sprintf("%s_%s%s", info.Type, msgID, ext))
 	} else {
-		fileName = fmt.Sprintf("%s_%s", msgID, filepath.Base(fileName))
+		fileName = sanitizeFileName(fmt.Sprintf("%s_%s", msgID, filepath.Base(fileName)))
 	}
 
 	outPath := filepath.Join(saveDir, fileName)
