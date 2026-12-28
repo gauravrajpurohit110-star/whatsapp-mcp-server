@@ -20,36 +20,18 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v5
       with:
-        go-version: '1.23'
-        check-latest: true
+        go-version-file: go.mod
+        cache: true
 
     - name: Install build dependencies
       run: |
         sudo apt-get update
         sudo apt-get install -y gcc gcc-mingw-w64-x86-64
 
-    - name: Resolve & Verify Go dependencies
+    - name: Download pinned Go dependencies
       run: |
-        if [ -f go.sum ]; then
-          go mod download
-        else
-          go get go.mau.fi/whatsmeow@latest
-          go get github.com/mattn/go-sqlite3@latest
-          go get github.com/mark3labs/mcp-go@latest
-          go get github.com/skip2/go-qrcode@latest
-          go get github.com/mdp/qrterminal/v3@latest
-          go get google.golang.org/protobuf@latest
-          go mod tidy
-        fi
-
-    - name: Upload resolved go.mod/go.sum (bootstrap)
-      if: hashFiles('go.sum') != ''
-      uses: actions/upload-artifact@v4
-      with:
-        name: pinned-gomod
-        path: |
-          go.mod
-          go.sum
+        go mod download
+        go mod verify
 
     - name: Run Unit Tests
       env:
