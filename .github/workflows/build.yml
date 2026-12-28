@@ -3,11 +3,12 @@ name: Build WhatsApp MCP Server
 on:
   push:
     branches: [ "main", "master" ]
+    tags: [ "v*" ]
   workflow_dispatch:
 
 jobs:
   build:
-    name: Cross-Compile Windows Binary
+    name: Test & Cross-Compile (Windows + Linux)
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -22,22 +23,41 @@ jobs:
         go-version: '1.23'
         check-latest: true
 
-    - name: Install MinGW Cross Compiler
+    - name: Install build dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y gcc-mingw-w64-x86-64
+        sudo apt-get install -y gcc gcc-mingw-w64-x86-64
 
-    - name: Download Go dependencies
+    - name: Resolve & Verify Go dependencies
       run: |
-        go get go.mau.fi/whatsmeow@latest
-        go get github.com/mattn/go-sqlite3@latest
-        go get github.com/mark3labs/mcp-go@latest
-        go get github.com/skip2/go-qrcode@latest
-        go get github.com/mdp/qrterminal/v3@latest
-        go get google.golang.org/protobuf@latest
-        go mod tidy
+        if [ -f go.sum ]; then
+          go mod download
+        else
+          go get go.mau.fi/whatsmeow@latest
+          go get github.com/mattn/go-sqlite3@latest
+          go get github.com/mark3labs/mcp-go@latest
+          go get github.com/skip2/go-qrcode@latest
+          go get github.com/mdp/qrterminal/v3@latest
+          go get google.golang.org/protobuf@latest
+          go mod tidy
+        fi
 
-    - name: Build Standalone Windows Executable
+    - name: Upload resolved go.mod/go.sum (bootstrap)
+      if: hashFiles('go.sum') != ''
+      uses: actions/upload-artifact@v4
+      with:
+        name: pinned-gomod
+        path: |
+          go.mod
+          go.sum
+
+    - name: Run Unit Tests
+      env:
+        CGO_ENABLED: 1
+      run: |
+        go test -v ./...
+
+    - name: Build Windows Executable
       env:
         CGO_ENABLED: 1
         CC: x86_64-w64-mingw32-gcc
@@ -46,9 +66,23 @@ jobs:
       run: |
         go build -v -ldflags="-s -w" -o whatsapp-mcp.exe main.go
 
-    - name: Upload Binary to GitHub Release
+    - name: Build Linux Executable
+      env:
+        CGO_ENABLED: 1
+        CC: gcc
+        GOOS: linux
+        GOARCH: amd64
+      run: |
+        go build -v -ldflags="-s -w" -o whatsapp-mcp-linux-amd64 main.go
+
+    - name: Upload Binaries to GitHub Release
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
-        gh release view latest >/dev/null 2>&1 || gh release create latest --title "Latest Build" --notes "Automated Windows build"
-        gh release upload latest whatsapp-mcp.exe --clobber
+        if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+          TAG="${GITHUB_REF#refs/tags/}"
+          gh release view "${TAG}" >/dev/null 2>&1 || gh release create "${TAG}" --title "Release ${TAG}" --generate-notes
+          gh release upload "${TAG}" whatsapp-mcp.exe whatsapp-mcp-linux-amd64 --clobber
+        fi
+        gh release view latest >/dev/null 2>&1 || gh release create latest --title "Latest Build" --notes "Automated Windows & Linux build"
+        gh release upload latest whatsapp-mcp.exe whatsapp-mcp-linux-amd64 --clobber

@@ -61,7 +61,7 @@ flowchart LR
 ## Key Features
 
 - **Native & Ultra-Lightweight** — Single compiled binary speaking WhatsApp Multi-Device directly. Uses ~30 MB RAM and stays silent on stdout so MCP JSON-RPC never breaks.
-- **Strict Permission Guardrails** — Reading group chats is configurable (`allow_all_groups_read`). Private 1-on-1 reads and **every** outgoing message require either pre-approval in `whitelist.json` or live confirmation via a top-most Windows dialog (**Allow Once**, **Always Allow**, **Deny**) with a 45-second auto-deny timeout.
+- **Strict Permission Guardrails** — Reading group chats is configurable (`allow_all_groups_read`). Private 1-on-1 reads and **every** outgoing message require either pre-approval in `whitelist.json` or live confirmation via a top-most Windows dialog (**Allow Once**, **Always Allow**, **Deny**) with a 45-second auto-deny timeout. On Linux/macOS, interactive popups are not available yet—unapproved actions fail closed until preconfigured in `whitelist.json`.
 - **Privacy-Aware Search & Previews** — `search_messages` and `get_unread_messages` exclude unapproved private chats, and `list_recent_chats` automatically redacts their previews.
 - **On-Demand Chat History Sync** — Keep your database small. Pull older message history for **one specific chat** whenever you need it via `sync_chat_history`, without mirroring your entire account.
 - **Unread Tracking & Smart JID Resolution** — Filter by `unread_only`, check live read receipts, and query chats by phone number, contact name, group name, or `@lid` seamlessly.
@@ -75,10 +75,11 @@ flowchart LR
 
 ### 1. Download or Build
 
-- **Prebuilt Binary (Windows):** Download `whatsapp-mcp.exe` from the [Releases](https://github.com/gauravrajpurohit110-star/whatsapp-mcp-server/releases) page.
+- **Prebuilt Binaries (Windows & Linux):** Download `whatsapp-mcp.exe` or `whatsapp-mcp-linux-amd64` from the [Releases](https://github.com/gauravrajpurohit110-star/whatsapp-mcp-server/releases) page.
 - **Build from Source (Windows / Linux):** Requires Go 1.23+ with CGO and a C compiler (`gcc` / MinGW-w64):
   ```bash
   CGO_ENABLED=1 go build -ldflags="-s -w" -o whatsapp-mcp.exe main.go
+  go test -v ./...
   ```
 
 ### 2. Configure Your Whitelist

@@ -177,6 +177,9 @@ func (w *WhitelistConfig) IsReadAllowed(target string) bool {
 	return info != nil && info.AlwaysAllowRead
 }
 
+// PromptFunc can be overridden in tests to avoid spawning a desktop dialog.
+var PromptFunc = promptGuardrailPopup
+
 // CheckPermission enforces strict guardrails for read_chat, send_message, and update_whitelist.
 // - Group reads are allowed if AllowAllGroupsRead is true.
 // - Private 1-on-1 reads and all sends require AlwaysAllow* or interactive user approval.
@@ -208,7 +211,7 @@ func (w *WhitelistConfig) CheckPermission(action string, target string, preview 
 	w.mu.RUnlock()
 
 	// Not pre-approved: prompt user via Windows Guardrail popup (Allow Once / Always Allow / Deny)
-	decision := promptGuardrailPopup(action, displayName, target, preview)
+	decision := PromptFunc(action, displayName, target, preview)
 	switch decision {
 	case "once":
 		return true, "Permission granted for this request only (Allow Once)."
@@ -226,6 +229,12 @@ func (w *WhitelistConfig) CheckPermission(action string, target string, preview 
 				storeKey = strings.TrimSpace(target)
 			}
 		}
+
+		// Snapshot previous state so we can roll back if persisting to disk fails
+		w.mu.RLock()
+		prev, hadPrev := w.Contacts[storeKey]
+		w.mu.RUnlock()
+
 		var allowRead, allowSend *bool
 		t := true
 		if action == "read_chat" {
@@ -235,9 +244,20 @@ func (w *WhitelistConfig) CheckPermission(action string, target string, preview 
 		}
 		w.UpdateContact(storeKey, displayName, allowRead, allowSend)
 		if whitelistPath != "" {
-			_ = w.Save(whitelistPath)
+			if err := w.Save(whitelistPath); err != nil {
+				w.mu.Lock()
+				if hadPrev {
+					w.Contacts[storeKey] = prev
+				} else {
+					delete(w.Contacts, storeKey)
+				}
+				w.mu.Unlock()
+				return false, fmt.Sprintf("Failed to save permanent permission to whitelist: %v", err)
+			}
 		}
 		return true, "Permission granted permanently (Always Allow)."
+	case "unsupported_os":
+		return false, fmt.Sprintf("Interactive approval popup is only supported on Windows; preconfigure '%s' in whitelist.json on this platform.", displayName)
 	default:
 		return false, fmt.Sprintf("User denied '%s' permission for '%s'.", action, displayName)
 	}
@@ -285,7 +305,7 @@ func truncateRunes(s string, maxRunes int) (string, bool) {
 
 func promptGuardrailPopup(action, name, target, preview string) string {
 	if runtime.GOOS != "windows" {
-		return "deny"
+		return "unsupported_os"
 	}
 	if v := strings.ToLower(strings.TrimSpace(os.Getenv("WHATSAPP_MCP_HEADLESS"))); v == "1" || v == "true" || v == "yes" {
 		return "deny"
