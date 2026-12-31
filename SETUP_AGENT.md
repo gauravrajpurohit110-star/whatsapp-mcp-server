@@ -29,7 +29,7 @@ Create a clean local folder (e.g. `~/whatsapp-mcp` or `%USERPROFILE%\whatsapp-mc
   chmod +x ~/whatsapp-mcp/whatsapp-mcp
   ```
 
-*(Fallback if download fails or on another CPU arch: clone this repo and run `CGO_ENABLED=1 go build -ldflags="-s -w" -o whatsapp-mcp main.go`.)*
+*(Verify integrity by downloading `SHA256SUMS.txt` from the same release and checking `Get-FileHash -Algorithm SHA256` on Windows or `sha256sum -c SHA256SUMS.txt` on Linux. Fallback if download fails or on another CPU arch: clone this repo and run `CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o whatsapp-mcp main.go`.)*
 
 ---
 
@@ -44,7 +44,7 @@ Inside the same folder as the binary, create `whitelist.json` (identical to `whi
 }
 ```
 
-Do **not** pre-approve any private contact automatically. Every private read and every outgoing send will require the user's explicit approval (**Send** / **Always Allow Permission** / **Denied**).
+Do **not** pre-approve any private contact automatically. Every private read requires **Allow Once** / **Always Allow Permission** / **Denied**, and every unapproved send requires **Send** / **Always Allow Permission** / **Denied**. Local file uploads use a separate `always_allow_send_files` permission.
 
 ---
 
@@ -62,7 +62,7 @@ Add the `"whatsapp"` entry to your own MCP config file using the **absolute path
 }
 ```
 
-*(For remote/web clients like Gemini Spark instead of local stdio, run `./whatsapp-mcp.exe --http 127.0.0.1:8080`, expose localhost through an HTTPS tunnel, and connect to `/mcp` or `/sse` with `Authorization: Bearer <token from .mcp_token>`.)*
+*(For remote/web MCP clients instead of local stdio, run `./whatsapp-mcp.exe --http 127.0.0.1:8080`, expose localhost through an HTTPS tunnel, and connect to `/mcp` or `/sse` with `Authorization: Bearer <token from .mcp_token>`. For privacy, the raw token is never printed to stderr.)*
 
 ---
 
@@ -89,5 +89,5 @@ Then stop the `--pair-qr` process (Ctrl+C) and delete `whatsapp_qr.png` if prese
 2. Call `get_whatsapp_status` and confirm `"connected": true`.
 3. Call `list_whitelist` and confirm no private contacts were pre-approved without permission.
 4. Reply concisely telling the user setup is complete and remind them:
-   - Unapproved private reads and **all** outgoing messages require their confirmation popup on Windows (**Send**, **Always Allow Permission**, **Denied**).
+   - Unapproved private reads (**Allow Once** / **Always Allow Permission** / **Denied**) and unapproved sends (**Send** / **Always Allow Permission** / **Denied**) require their confirmation popup on Windows; file uploads (`always_allow_send_files`) and custom download paths prompt separately.
    - *(Optional)* Set `PHONON_EXE`, `FFMPEG_EXE`, and `PHONON_VOICE_PATH` later if they want TTS voice notes.

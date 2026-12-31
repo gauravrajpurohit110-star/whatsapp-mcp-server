@@ -1,24 +1,29 @@
 name: Build WhatsApp MCP Server
 
 on:
+  pull_request:
+    branches: [ "main", "master" ]
   push:
     branches: [ "main", "master" ]
     tags: [ "v*" ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  build:
-    name: Test & Cross-Compile (Windows + Linux)
+  test:
+    name: Vet, Race Tests & Cross-Compile (Windows + Linux)
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
     - name: Set up Go
-      uses: actions/setup-go@v5
+      uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
       with:
         go-version-file: go.mod
         cache: true
@@ -28,16 +33,35 @@ jobs:
         sudo apt-get update
         sudo apt-get install -y gcc gcc-mingw-w64-x86-64
 
-    - name: Download pinned Go dependencies
+    - name: Download and verify pinned Go dependencies
       run: |
         go mod download
         go mod verify
 
-    - name: Run Unit Tests
+    - name: Run go vet
       env:
         CGO_ENABLED: 1
+      run: go vet ./...
+
+    - name: Run unit tests with race detector
+      env:
+        CGO_ENABLED: 1
+      run: go test -race -v ./...
+
+    - name: Check known vulnerabilities (govulncheck)
       run: |
-        go test -v ./...
+        go install golang.org/x/vuln/cmd/govulncheck@latest
+        govulncheck ./...
+      continue-on-error: true
+
+    - name: Compute build version
+      id: ver
+      run: |
+        if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+          echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+        else
+          echo "version=dev-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+        fi
 
     - name: Build Windows Executable
       env:
@@ -46,7 +70,7 @@ jobs:
         GOOS: windows
         GOARCH: amd64
       run: |
-        go build -v -ldflags="-s -w" -o whatsapp-mcp.exe main.go
+        go build -v -trimpath -ldflags="-s -w -X whatsapp-mcp/server.AppVersion=${{ steps.ver.outputs.version }}" -o whatsapp-mcp.exe main.go
 
     - name: Build Linux Executable
       env:
@@ -55,16 +79,42 @@ jobs:
         GOOS: linux
         GOARCH: amd64
       run: |
-        go build -v -ldflags="-s -w" -o whatsapp-mcp-linux-amd64 main.go
+        go build -v -trimpath -ldflags="-s -w -X whatsapp-mcp/server.AppVersion=${{ steps.ver.outputs.version }}" -o whatsapp-mcp-linux-amd64 main.go
 
-    - name: Upload Binaries to GitHub Release
+    - name: Generate SHA-256 checksums
+      run: |
+        sha256sum whatsapp-mcp.exe whatsapp-mcp-linux-amd64 > SHA256SUMS.txt
+        cat SHA256SUMS.txt
+
+    - name: Upload build artifacts
+      uses: actions/upload-artifact@v4
+      with:
+        name: whatsapp-mcp-binaries
+        path: |
+          whatsapp-mcp.exe
+          whatsapp-mcp-linux-amd64
+          SHA256SUMS.txt
+
+  release:
+    name: Publish Tagged GitHub Release
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+    - name: Download build artifacts
+      uses: actions/download-artifact@v4
+      with:
+        name: whatsapp-mcp-binaries
+
+    - name: Upload binaries and checksums to GitHub Release
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
-        if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-          TAG="${GITHUB_REF#refs/tags/}"
-          gh release view "${TAG}" >/dev/null 2>&1 || gh release create "${TAG}" --title "Release ${TAG}" --generate-notes
-          gh release upload "${TAG}" whatsapp-mcp.exe whatsapp-mcp-linux-amd64 --clobber
-        fi
+        TAG="${GITHUB_REF#refs/tags/}"
+        gh release view "${TAG}" >/dev/null 2>&1 || gh release create "${TAG}" --title "Release ${TAG}" --generate-notes
+        gh release upload "${TAG}" whatsapp-mcp.exe whatsapp-mcp-linux-amd64 SHA256SUMS.txt --clobber
         gh release view latest >/dev/null 2>&1 || gh release create latest --title "Latest Build" --notes "Automated Windows & Linux build"
-        gh release upload latest whatsapp-mcp.exe whatsapp-mcp-linux-amd64 --clobber
+        gh release upload latest whatsapp-mcp.exe whatsapp-mcp-linux-amd64 SHA256SUMS.txt --clobber

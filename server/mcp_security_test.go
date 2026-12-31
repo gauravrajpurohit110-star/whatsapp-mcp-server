@@ -3,8 +3,11 @@ package server
 import (
 	"context"
 	"database/sql"
+	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -72,6 +75,7 @@ func newSecurityHarness(t *testing.T, wl *config.WhitelistConfig) *testHarness {
 		ClientMgr: &whatsapp.ClientManager{
 			DB:       db,
 			MsgStore: ms,
+			DBPath:   filepath.Join(t.TempDir(), "test.sqlite3"),
 		},
 		Whitelist:     wl,
 		WhitelistPath: wlPath,
@@ -203,14 +207,21 @@ func TestSecurity_GroupReadApprovalDoesNotBypassGroupSend(t *testing.T) {
 func TestSecurity_DocumentAndVoiceToolsAlwaysRequireApproval(t *testing.T) {
 	h := newSecurityHarness(t, &config.WhitelistConfig{AllowAllGroupsRead: true})
 	var seenPreviews []string
+	var seenActions []string
 	mockPrompt(t, func(action, name, target, preview string) string {
+		seenActions = append(seenActions, action)
 		seenPreviews = append(seenPreviews, preview)
 		return "deny"
 	})
 
+	pdfPath := filepath.Join(t.TempDir(), "secret.pdf")
+	if err := os.WriteFile(pdfPath, []byte("confidential"), 0600); err != nil {
+		t.Fatalf("write temp pdf: %v", err)
+	}
+
 	if _, isErr := h.callTool(t, "send_whatsapp_document", map[string]any{
 		"recipient": "15559990002",
-		"file_path": "secret.pdf",
+		"file_path": pdfPath,
 		"caption":   "confidential",
 	}); !isErr {
 		t.Fatalf("expected document send to be denied")
@@ -224,8 +235,24 @@ func TestSecurity_DocumentAndVoiceToolsAlwaysRequireApproval(t *testing.T) {
 	if h.docCalls != 0 || h.voiceCalls != 0 {
 		t.Fatalf("CRITICAL: media sent without approval! doc=%d voice=%d", h.docCalls, h.voiceCalls)
 	}
+	if len(seenActions) != 2 || seenActions[0] != "send_document" || seenActions[1] != "send_message" {
+		t.Fatalf("unexpected actions: %+v", seenActions)
+	}
 	if len(seenPreviews) != 2 || !strings.HasPrefix(seenPreviews[0], "[Document:") || !strings.HasPrefix(seenPreviews[1], "[Voice Message]") {
 		t.Fatalf("unexpected previews: %+v", seenPreviews)
+	}
+
+	// AlwaysAllowSend (plain text) must NOT authorize send_whatsapp_document
+	h2 := newSecurityHarness(t, &config.WhitelistConfig{
+		Contacts: map[string]config.ContactPermission{
+			"15559990002": {Name: "Friend", AlwaysAllowSend: true, AlwaysAllowSendFiles: false},
+		},
+	})
+	if txt, isErr := h2.callTool(t, "send_whatsapp_document", map[string]any{
+		"recipient": "15559990002",
+		"file_path": pdfPath,
+	}); !isErr || !strings.Contains(txt, "ACCESS_DENIED") || h2.docCalls != 0 {
+		t.Fatalf("CRITICAL: AlwaysAllowSend bypassed document guardrail! isErr=%v doc=%d text=%s", isErr, h2.docCalls, txt)
 	}
 }
 
@@ -579,5 +606,157 @@ func TestSecurity_ScheduleMessageEnforcesGuardrailAndLifecycle(t *testing.T) {
 	cancelTxt, cancelErr := h.callTool(t, "cancel_scheduled_message", map[string]any{"id": items[0].ID})
 	if cancelErr || !strings.Contains(cancelTxt, `"cancelled": true`) {
 		t.Fatalf("expected cancellation success, isErr=%v text=%s", cancelErr, cancelTxt)
+	}
+}
+
+func TestSecurity_AutoReplyListenerCannotBypassReadGuardrail(t *testing.T) {
+	h := newSecurityHarness(t, &config.WhitelistConfig{
+		AllowAllGroupsRead: false,
+		Contacts: map[string]config.ContactPermission{
+			"15557770099": {Name: "SendOnly", AlwaysAllowSend: true, AlwaysAllowRead: false},
+		},
+	})
+	var seenAction string
+	mockPrompt(t, func(action, name, target, preview string) string {
+		seenAction = action
+		return "deny"
+	})
+
+	txt, isErr := h.callTool(t, "start_chat_listener", map[string]any{
+		"chat_jid":   "15557770099",
+		"reply_text": "Hello",
+	})
+	if !isErr || !strings.Contains(txt, "ACCESS_DENIED") || seenAction != "read_chat" {
+		t.Fatalf("CRITICAL: send-only contact bypassed read_chat on auto-reply listener! isErr=%v action=%q text=%s", isErr, seenAction, txt)
+	}
+
+	// Verify list_chat_listeners redacts events if ReadApproved=false
+	_, err := h.opts.ClientMgr.StartListener(whatsapp.ListenerConfig{
+		ChatJID: "15557770099@s.whatsapp.net", DurationSeconds: 60, ReadApproved: false,
+	})
+	if err != nil {
+		t.Fatalf("StartListener: %v", err)
+	}
+	h.opts.ClientMgr.ProcessListenerMessage("15557770099@s.whatsapp.net", "S1", "SendOnly", "top secret private text", false, time.Now())
+	listTxt, listErr := h.callTool(t, "list_chat_listeners", map[string]any{})
+	if listErr || strings.Contains(listTxt, "top secret private text") {
+		t.Fatalf("CRITICAL: list_chat_listeners leaked unread private message! text=%s", listTxt)
+	}
+}
+
+func TestSecurity_ListWhitelistConcurrentRace(t *testing.T) {
+	h := newSecurityHarness(t, &config.WhitelistConfig{AllowAllGroupsRead: true})
+	var wg sync.WaitGroup
+	tr := true
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				_, _ = h.callTool(t, "list_whitelist", map[string]any{})
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				h.opts.Whitelist.UpdateContact("15551119999", "RaceTest", &tr, &tr)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestSecurity_UpdateWhitelistBlocksSilentNameSpoof(t *testing.T) {
+	h := newSecurityHarness(t, &config.WhitelistConfig{AllowAllGroupsRead: true})
+	var seenPreview string
+	promptCalls := 0
+	mockPrompt(t, func(action, name, target, preview string) string {
+		promptCalls++
+		seenPreview = preview
+		return "deny"
+	})
+
+	txt, isErr := h.callTool(t, "update_whitelist_contact", map[string]any{
+		"phone_number": "15556660000",
+		"name":         "Mom",
+	})
+	if !isErr || !strings.Contains(txt, "ACCESS_DENIED") || promptCalls != 1 {
+		t.Fatalf("CRITICAL: silent contact rename bypassed guardrail! isErr=%v prompts=%d text=%s", isErr, promptCalls, txt)
+	}
+	if !strings.Contains(seenPreview, "Mom") {
+		t.Fatalf("expected new name in popup preview, got %q", seenPreview)
+	}
+}
+
+func TestSecurity_DownloadMediaPromptsForCustomSaveDir(t *testing.T) {
+	h := newSecurityHarness(t, &config.WhitelistConfig{AllowAllGroupsRead: true})
+	_ = h.opts.ClientMgr.MsgStore.SaveMessageWithMedia(&mcpStore.MessageRecord{
+		ID: "MEDIA_1", ChatJID: "120363000000000001@g.us", SenderJID: "15551110001@s.whatsapp.net",
+		SenderName: "Member", Text: "[Document: a.pdf]", Timestamp: time.Now(), IsGroup: true,
+	}, `{"type":"document","direct_path":"/x","file_name":"a.pdf"}`)
+
+	var seenAction string
+	mockPrompt(t, func(action, name, target, preview string) string {
+		seenAction = action
+		return "deny"
+	})
+
+	outsideDir := filepath.Join(t.TempDir(), "startup")
+	txt, isErr := h.callTool(t, "download_media", map[string]any{
+		"message_id": "MEDIA_1",
+		"save_dir":   outsideDir,
+	})
+	if !isErr || !strings.Contains(txt, "ACCESS_DENIED") || seenAction != "write_file" {
+		t.Fatalf("CRITICAL: custom save_dir did not require write_file approval! isErr=%v action=%q text=%s", isErr, seenAction, txt)
+	}
+}
+
+func TestSecurity_PollRejectsFractionalSelectableCount(t *testing.T) {
+	h := newSecurityHarness(t, &config.WhitelistConfig{AllowAllGroupsRead: true})
+	mockPrompt(t, func(action, name, target, preview string) string {
+		t.Fatal("popup should not trigger on invalid selectable_count")
+		return "once"
+	})
+
+	txt, isErr := h.callTool(t, "send_whatsapp_poll", map[string]any{
+		"recipient":        "15559990003",
+		"question":         "Pick?",
+		"options":          []any{"A", "B"},
+		"selectable_count": float64(1.5),
+	})
+	if !isErr || !strings.Contains(txt, "integer") {
+		t.Fatalf("expected integer validation error, got isErr=%v text=%s", isErr, txt)
+	}
+}
+
+func TestHTTP_ExtractClientIPAndLimiterPrunesWithoutWipe(t *testing.T) {
+	req, _ := http.NewRequest("GET", "/mcp", nil)
+	req.RemoteAddr = "127.0.0.1:54321"
+	req.Header.Set("X-Forwarded-For", "203.0.113.10, 127.0.0.1")
+
+	ip, isLoop := extractClientIP(req, false)
+	if !isLoop || ip != "127.0.0.1" {
+		t.Fatalf("without trustProxy, must ignore X-Forwarded-For; got ip=%q isLoop=%v", ip, isLoop)
+	}
+	ip2, isLoop2 := extractClientIP(req, true)
+	if isLoop2 || ip2 != "203.0.113.10" {
+		t.Fatalf("with trustProxy on loopback, expected leftmost XFF IP; got ip=%q isLoop=%v", ip2, isLoop2)
+	}
+
+	limiter := &authFailureLimiter{failures: make(map[string][]time.Time)}
+	old := time.Now().Add(-5 * time.Minute)
+	for i := 0; i < 20; i++ {
+		limiter.recordFailure("198.51.100.7")
+	}
+	for i := 0; i < 1005; i++ {
+		limiter.failures[string(rune('A'+(i%26)))+string(rune(48+i))] = []time.Time{old}
+	}
+	// Next failure crosses len > 1000 and must prune expired buckets without clearing 198.51.100.7
+	limiter.recordFailure("203.0.113.55")
+	if !limiter.isBlocked("198.51.100.7") {
+		t.Fatal("active attacker IP must remain blocked after expired-bucket pruning")
+	}
+	if len(limiter.failures) > 5 {
+		t.Fatalf("expected expired buckets pruned, remaining=%d", len(limiter.failures))
 	}
 }

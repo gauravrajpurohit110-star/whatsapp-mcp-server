@@ -2,38 +2,26 @@ package whatsapp
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"fmt"
 	"os"
 	"strings"
 	"sync"
 	"time"
+
+	"whatsapp-mcp/internal/util"
 )
 
-func newShortID(prefix string) string {
-	b := make([]byte, 4)
-	_, _ = rand.Read(b)
-	return fmt.Sprintf("%s_%s", prefix, hex.EncodeToString(b))
-}
+const (
+	maxActiveListeners   = 20
+	maxTotalListeners    = 30
+	maxRecentEvents      = 25
+	schedulerMaxAttempts = 3
+	schedulerMaxLateness = 24 * time.Hour
+)
 
-// SendPoll creates and sends a native WhatsApp poll message.
-// selectableCount: 1 for single-choice, 0 for unlimited multi-choice, or N for up to N choices.
-func (m *ClientManager) SendPoll(recipient string, question string, options []string, selectableCount int) (*SendResult, error) {
-	if err := m.ensureConnected(); err != nil {
-		return nil, err
-	}
-	targetJID, err := m.ParseJID(recipient)
-	if err != nil {
-		return nil, err
-	}
-
-	q := strings.TrimSpace(question)
-	if q == "" {
-		return nil, fmt.Errorf("poll question cannot be empty")
-	}
-
-	seen := make(map[string]bool)
+// ValidatePollOptions trims, deduplicates case-insensitively, and enforces WhatsApp's 2–12 option limit.
+func ValidatePollOptions(options []string) ([]string, error) {
+	seen := make(map[string]bool, len(options))
 	cleanOpts := make([]string, 0, len(options))
 	for _, o := range options {
 		opt := strings.TrimSpace(o)
@@ -52,6 +40,28 @@ func (m *ClientManager) SendPoll(recipient string, question string, options []st
 	}
 	if len(cleanOpts) > 12 {
 		return nil, fmt.Errorf("whatsapp polls support at most 12 options (got %d)", len(cleanOpts))
+	}
+	return cleanOpts, nil
+}
+
+// SendPoll creates and sends a native WhatsApp poll message.
+// selectableCount: 1 for single-choice, 0 for unlimited multi-choice, or N for up to N choices.
+func (m *ClientManager) SendPoll(recipient string, question string, options []string, selectableCount int) (*SendResult, error) {
+	if err := m.ensureConnected(); err != nil {
+		return nil, err
+	}
+	targetJID, err := m.ParseJID(recipient)
+	if err != nil {
+		return nil, err
+	}
+
+	q := strings.TrimSpace(question)
+	if q == "" {
+		return nil, fmt.Errorf("poll question cannot be empty")
+	}
+	cleanOpts, err := ValidatePollOptions(options)
+	if err != nil {
+		return nil, err
 	}
 	if selectableCount < 0 || selectableCount > len(cleanOpts) {
 		return nil, fmt.Errorf("selectable_count must be between 0 (multiple) and %d", len(cleanOpts))
@@ -89,6 +99,7 @@ type ListenerConfig struct {
 	MaxReplies      int
 	StopOnUserReply bool
 	CooldownSeconds int
+	ReadApproved    bool
 	// Optional send hook for deterministic unit tests (defaults to m.SendMessage).
 	SendFn func(recipient, message string) (*SendResult, error)
 }
@@ -104,6 +115,7 @@ type ChatListenerSnapshot struct {
 	RepliesSent     int             `json:"replies_sent"`
 	StopOnUserReply bool            `json:"stop_on_user_reply"`
 	CooldownSeconds int             `json:"cooldown_seconds"`
+	ReadApproved    bool            `json:"read_approved"`
 	Status          string          `json:"status"`
 	StartedAt       time.Time       `json:"started_at"`
 	ExpiresAt       time.Time       `json:"expires_at"`
@@ -112,10 +124,11 @@ type ChatListenerSnapshot struct {
 }
 
 type chatListener struct {
-	snap       ChatListenerSnapshot
-	aliases    map[string]bool
-	sendFn     func(recipient, message string) (*SendResult, error)
-	inFlightAt time.Time
+	snap           ChatListenerSnapshot
+	aliases        map[string]bool
+	sendFn         func(recipient, message string) (*SendResult, error)
+	inFlightCount  int
+	pendingReplies int
 }
 
 type listenerState struct {
@@ -135,21 +148,28 @@ func (m *ClientManager) ensureListenerState() *listenerState {
 	return m.ls
 }
 
+func aliasesIntersect(a, b map[string]bool) bool {
+	for k := range a {
+		if b[k] {
+			return true
+		}
+	}
+	return false
+}
+
 func (ls *listenerState) expireLocked(now time.Time) {
 	for _, l := range ls.listeners {
 		if l.snap.Status == "active" && now.After(l.snap.ExpiresAt) {
 			l.snap.Status = "stopped_timeout"
 		}
 	}
-	// Prune old bot-sent message IDs (> 5 min)
 	cutoff := now.Add(-5 * time.Minute)
 	for id, ts := range ls.botSentIDs {
 		if ts.Before(cutoff) {
 			delete(ls.botSentIDs, id)
 		}
 	}
-	// Keep at most 30 total listeners (drop oldest inactive first)
-	if len(ls.listeners) > 30 {
+	if len(ls.listeners) > maxTotalListeners {
 		var active, inactive []*chatListener
 		for _, l := range ls.listeners {
 			if l.snap.Status == "active" {
@@ -158,7 +178,7 @@ func (ls *listenerState) expireLocked(now time.Time) {
 				inactive = append(inactive, l)
 			}
 		}
-		keepInactive := 30 - len(active)
+		keepInactive := maxTotalListeners - len(active)
 		if keepInactive < 0 {
 			keepInactive = 0
 		}
@@ -186,7 +206,7 @@ func cloneSnapshot(s ChatListenerSnapshot) ChatListenerSnapshot {
 
 // StartListener activates a time-bounded listener (and optional auto-reply) on a single chat.
 func (m *ClientManager) StartListener(cfg ListenerConfig) (*ChatListenerSnapshot, error) {
-	chatJID := strings.TrimSpace(cfg.ChatJID)
+	chatJID := util.StripADDevice(cfg.ChatJID)
 	if chatJID == "" {
 		return nil, fmt.Errorf("chat_jid is required")
 	}
@@ -202,12 +222,18 @@ func (m *ClientManager) StartListener(cfg ListenerConfig) (*ChatListenerSnapshot
 	if cfg.MaxReplies < 0 {
 		cfg.MaxReplies = 0
 	}
+	replyText := strings.TrimSpace(cfg.ReplyText)
+	if replyText != "" && cfg.MaxReplies == 0 && cfg.CooldownSeconds < 1 {
+		cfg.CooldownSeconds = 1
+	}
 
 	displayName := strings.TrimSpace(cfg.DisplayName)
 	aliasSet := map[string]bool{chatJID: true}
 	if m.MsgStore != nil {
 		for _, a := range m.MsgStore.ResolveJIDAliases(chatJID) {
-			aliasSet[a] = true
+			if s := util.StripADDevice(a); s != "" {
+				aliasSet[s] = true
+			}
 		}
 		if displayName == "" {
 			displayName = m.MsgStore.LookupDisplayName(chatJID)
@@ -217,14 +243,15 @@ func (m *ClientManager) StartListener(cfg ListenerConfig) (*ChatListenerSnapshot
 	now := time.Now()
 	l := &chatListener{
 		snap: ChatListenerSnapshot{
-			ID:              newShortID("lst"),
+			ID:              util.NewShortID("lst"),
 			ChatJID:         chatJID,
 			DisplayName:     displayName,
-			ReplyText:       strings.TrimSpace(cfg.ReplyText),
+			ReplyText:       replyText,
 			TriggerContains: strings.TrimSpace(cfg.TriggerContains),
 			MaxReplies:      cfg.MaxReplies,
 			StopOnUserReply: cfg.StopOnUserReply,
 			CooldownSeconds: cfg.CooldownSeconds,
+			ReadApproved:    cfg.ReadApproved,
 			Status:          "active",
 			StartedAt:       now,
 			ExpiresAt:       now.Add(time.Duration(cfg.DurationSeconds) * time.Second),
@@ -237,12 +264,23 @@ func (m *ClientManager) StartListener(cfg ListenerConfig) (*ChatListenerSnapshot
 	ls := m.ensureListenerState()
 	ls.mu.Lock()
 	ls.expireLocked(now)
-	// Replace any existing active listener on the same chat to avoid duplicate auto-replies
+
+	activeCount := 0
 	for _, existing := range ls.listeners {
-		if existing.snap.Status == "active" && existing.aliases[chatJID] {
-			existing.snap.Status = "stopped_replaced"
+		if existing.snap.Status != "active" {
+			continue
 		}
+		if aliasesIntersect(existing.aliases, aliasSet) {
+			existing.snap.Status = "stopped_replaced"
+			continue
+		}
+		activeCount++
 	}
+	if activeCount >= maxActiveListeners {
+		ls.mu.Unlock()
+		return nil, fmt.Errorf("active listener limit reached (%d); stop an existing listener first", maxActiveListeners)
+	}
+
 	ls.listeners = append(ls.listeners, l)
 	snap := cloneSnapshot(l.snap)
 	ls.mu.Unlock()
@@ -252,7 +290,7 @@ func (m *ClientManager) StartListener(cfg ListenerConfig) (*ChatListenerSnapshot
 
 // StopListener manually stops an active listener by listener ID or chat JID/alias.
 func (m *ClientManager) StopListener(idOrChat string) (bool, error) {
-	target := strings.TrimSpace(idOrChat)
+	target := util.StripADDevice(idOrChat)
 	if target == "" {
 		return false, fmt.Errorf("id_or_chat is required")
 	}
@@ -292,11 +330,13 @@ func (m *ClientManager) ListListeners() []ChatListenerSnapshot {
 
 // ProcessListenerMessage evaluates an incoming or outgoing message against active listeners.
 func (m *ClientManager) ProcessListenerMessage(chatJID, msgID, senderName, text string, isFromMe bool, ts time.Time) {
+	normChat := util.StripADDevice(chatJID)
 	ls := m.ensureListenerState()
 	now := time.Now()
 
 	type replyTask struct {
 		listener *chatListener
+		msgID    string
 		target   string
 		reply    string
 		sendFn   func(recipient, message string) (*SendResult, error)
@@ -306,7 +346,6 @@ func (m *ClientManager) ProcessListenerMessage(chatJID, msgID, senderName, text 
 	ls.mu.Lock()
 	ls.expireLocked(now)
 
-	// Never treat the bot's own auto-reply echo as a human reply or new trigger
 	if msgID != "" {
 		if _, isBot := ls.botSentIDs[msgID]; isBot {
 			ls.mu.Unlock()
@@ -315,12 +354,11 @@ func (m *ClientManager) ProcessListenerMessage(chatJID, msgID, senderName, text 
 	}
 
 	for _, l := range ls.listeners {
-		if l.snap.Status != "active" || !l.aliases[chatJID] {
+		if l.snap.Status != "active" || !l.aliases[normChat] {
 			continue
 		}
 		if isFromMe {
-			// Guard against fast self-echo before SendMessage returned msgID
-			if !l.inFlightAt.IsZero() && now.Sub(l.inFlightAt) < 4*time.Second {
+			if l.inFlightCount > 0 {
 				continue
 			}
 			if l.snap.StopOnUserReply {
@@ -329,7 +367,6 @@ func (m *ClientManager) ProcessListenerMessage(chatJID, msgID, senderName, text 
 			continue
 		}
 
-		autoReplied := false
 		shouldReply := false
 		if l.snap.ReplyText != "" {
 			triggerOK := l.snap.TriggerContains == "" ||
@@ -337,30 +374,30 @@ func (m *ClientManager) ProcessListenerMessage(chatJID, msgID, senderName, text 
 			cooldownOK := l.snap.LastReplyAt == nil ||
 				l.snap.CooldownSeconds == 0 ||
 				now.Sub(*l.snap.LastReplyAt) >= time.Duration(l.snap.CooldownSeconds)*time.Second
-			quotaOK := l.snap.MaxReplies == 0 || l.snap.RepliesSent < l.snap.MaxReplies
+			quotaOK := l.snap.MaxReplies == 0 || (l.snap.RepliesSent+l.pendingReplies) < l.snap.MaxReplies
 			if triggerOK && cooldownOK && quotaOK {
 				shouldReply = true
-				autoReplied = true
-				l.inFlightAt = now
+				l.pendingReplies++
+				l.inFlightCount++
 				tCopy := now
 				l.snap.LastReplyAt = &tCopy
-				l.snap.RepliesSent++
-				if l.snap.MaxReplies > 0 && l.snap.RepliesSent >= l.snap.MaxReplies {
-					l.snap.Status = "stopped_max_replies"
-				}
 			}
 		}
 
+		evText := text
+		if !l.snap.ReadApproved {
+			evText = "[Message captured - read approval not granted]"
+		}
 		ev := CapturedEvent{
 			ID:         msgID,
 			SenderName: senderName,
-			Text:       text,
+			Text:       evText,
 			Timestamp:  ts,
-			AutoReply:  autoReplied,
+			AutoReply:  false,
 		}
 		l.snap.RecentEvents = append(l.snap.RecentEvents, ev)
-		if len(l.snap.RecentEvents) > 25 {
-			l.snap.RecentEvents = l.snap.RecentEvents[len(l.snap.RecentEvents)-25:]
+		if len(l.snap.RecentEvents) > maxRecentEvents {
+			l.snap.RecentEvents = l.snap.RecentEvents[len(l.snap.RecentEvents)-maxRecentEvents:]
 		}
 
 		if shouldReply {
@@ -370,6 +407,7 @@ func (m *ClientManager) ProcessListenerMessage(chatJID, msgID, senderName, text 
 			}
 			tasks = append(tasks, replyTask{
 				listener: l,
+				msgID:    msgID,
 				target:   l.snap.ChatJID,
 				reply:    l.snap.ReplyText,
 				sendFn:   fn,
@@ -378,26 +416,120 @@ func (m *ClientManager) ProcessListenerMessage(chatJID, msgID, senderName, text 
 	}
 	ls.mu.Unlock()
 
-	// Dispatch auto-replies outside the lock so whatsmeow's event loop never blocks
 	for _, task := range tasks {
+		m.bgWG.Add(1)
 		go func(t replyTask) {
+			defer m.bgWG.Done()
 			res, err := t.sendFn(t.target, t.reply)
+
+			ls.mu.Lock()
+			defer ls.mu.Unlock()
+			t.listener.pendingReplies--
+			if t.listener.pendingReplies < 0 {
+				t.listener.pendingReplies = 0
+			}
 			if err != nil {
+				t.listener.inFlightCount--
+				if t.listener.inFlightCount < 0 {
+					t.listener.inFlightCount = 0
+				}
 				fmt.Fprintf(os.Stderr, "[listener %s] auto-reply failed: %v\n", t.listener.snap.ID, err)
 				return
 			}
+			// Record botSentID BEFORE clearing inFlightCount so any late echo is guaranteed ignored
 			if res != nil && res.ID != "" {
-				ls.mu.Lock()
 				ls.botSentIDs[res.ID] = time.Now()
-				ls.mu.Unlock()
+			}
+			t.listener.inFlightCount--
+			if t.listener.inFlightCount < 0 {
+				t.listener.inFlightCount = 0
+			}
+			t.listener.snap.RepliesSent++
+			if t.msgID != "" {
+				for i := len(t.listener.snap.RecentEvents) - 1; i >= 0; i-- {
+					if t.listener.snap.RecentEvents[i].ID == t.msgID {
+						t.listener.snap.RecentEvents[i].AutoReply = true
+						break
+					}
+				}
+			}
+			if t.listener.snap.MaxReplies > 0 && t.listener.snap.RepliesSent >= t.listener.snap.MaxReplies && t.listener.snap.Status == "active" {
+				t.listener.snap.Status = "stopped_max_replies"
 			}
 		}(task)
 	}
 }
 
-// StartScheduler polls SQLite every second for due scheduled messages and dispatches them.
+func schedulerBackoffSeconds(attempt int) int64 {
+	switch attempt {
+	case 1:
+		return 15
+	case 2:
+		return 60
+	default:
+		return 300
+	}
+}
+
+// RunSchedulerTick atomically claims and processes due scheduled messages once.
+// Exported for deterministic unit testing without wall-clock sleeps.
+func (m *ClientManager) RunSchedulerTick(ctx context.Context, now time.Time) {
+	if m.MsgStore == nil {
+		return
+	}
+	due, err := m.MsgStore.ClaimDueScheduledMessages(now.Unix(), int64(schedulerMaxLateness.Seconds()))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[scheduler ERROR] failed claiming due messages: %v\n", err)
+		return
+	}
+	if len(due) == 0 {
+		return
+	}
+
+	sendFn := m.SchedulerSendFn
+	if sendFn == nil {
+		sendFn = m.SendMessageContext
+	}
+
+	for _, item := range due {
+		if ctx.Err() != nil {
+			if _, rErr := m.MsgStore.RescheduleOrFailScheduledMessage(item.ID, item.Attempts, schedulerMaxAttempts, 5, now.Unix(), "interrupted by shutdown"); rErr != nil {
+				fmt.Fprintf(os.Stderr, "[scheduler ERROR] failed rescheduling %s: %v\n", item.ID, rErr)
+			}
+			continue
+		}
+		if _, err := sendFn(ctx, item.RecipientJID, item.Message); err != nil {
+			backoff := schedulerBackoffSeconds(item.Attempts)
+			retrying, rErr := m.MsgStore.RescheduleOrFailScheduledMessage(item.ID, item.Attempts, schedulerMaxAttempts, backoff, now.Unix(), err.Error())
+			if rErr != nil {
+				fmt.Fprintf(os.Stderr, "[scheduler ERROR] failed updating %s after send error: %v\n", item.ID, rErr)
+			}
+			if retrying {
+				fmt.Fprintf(os.Stderr, "[scheduler %s] send failed (attempt %d/%d), retrying in %ds: %v\n", item.ID, item.Attempts, schedulerMaxAttempts, backoff, err)
+			} else {
+				fmt.Fprintf(os.Stderr, "[scheduler %s] permanently failed sending to %s: %v\n", item.ID, item.RecipientJID, err)
+			}
+			continue
+		}
+		if err := m.MsgStore.MarkScheduledMessageSent(item.ID); err != nil {
+			fmt.Fprintf(os.Stderr, "[scheduler ERROR] sent %s but failed updating status: %v\n", item.ID, err)
+		}
+	}
+}
+
+// StartScheduler recovers interrupted rows and polls SQLite every second for due scheduled messages.
 func (m *ClientManager) StartScheduler(ctx context.Context) {
+	if m.MsgStore != nil {
+		if n, err := m.MsgStore.RecoverInterruptedScheduledMessages(); err != nil {
+			fmt.Fprintf(os.Stderr, "[scheduler ERROR] failed recovering interrupted rows: %v\n", err)
+		} else if n > 0 {
+			fmt.Fprintf(os.Stderr, "[scheduler] marked %d interrupted scheduled message(s) as failed\n", n)
+		}
+	}
+
+	m.bgWG.Add(1)
 	go func() {
+		defer m.bgWG.Done()
 		ticker := time.NewTicker(1 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -405,21 +537,7 @@ func (m *ClientManager) StartScheduler(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case now := <-ticker.C:
-				if m.MsgStore == nil {
-					continue
-				}
-				due, err := m.MsgStore.GetDueScheduledMessages(now.Unix())
-				if err != nil || len(due) == 0 {
-					continue
-				}
-				for _, item := range due {
-					if _, err := m.SendMessage(item.RecipientJID, item.Message); err != nil {
-						_ = m.MsgStore.UpdateScheduledMessageStatus(item.ID, "failed", err.Error())
-						fmt.Fprintf(os.Stderr, "[scheduler %s] failed sending to %s: %v\n", item.ID, item.RecipientJID, err)
-					} else {
-						_ = m.MsgStore.UpdateScheduledMessageStatus(item.ID, "sent", "")
-					}
-				}
+				m.RunSchedulerTick(ctx, now)
 			}
 		}
 	}()

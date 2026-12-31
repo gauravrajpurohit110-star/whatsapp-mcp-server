@@ -71,12 +71,20 @@ func main() {
 		}
 	}
 
+	exitCode := 0
+	defer func() {
+		if exitCode != 0 {
+			os.Exit(exitCode)
+		}
+	}()
 	// Initialize WhatsApp Client Manager
 	clientMgr, err := whatsapp.NewClientManager(*dbPath, *pairQR)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error initializing WhatsApp client: %v\n", err)
 		os.Exit(1)
 	}
+	tokenPath := filepath.Join(baseDir, ".mcp_token")
+	clientMgr.SetSensitivePaths(*dbPath, *whitelistPath, tokenPath)
 	defer clientMgr.Close()
 
 	if *listGroups {
@@ -86,9 +94,8 @@ func main() {
 		groups, err := clientMgr.ListGroups(ctx)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error listing groups: %v\n", err)
-			cancel()
-			clientMgr.Close()
-			os.Exit(1)
+			exitCode = 1
+			return
 		}
 		data, _ := json.MarshalIndent(groups, "", "  ")
 		fmt.Println(string(data))
@@ -102,9 +109,8 @@ func main() {
 		detail, err := clientMgr.GetGroupParticipants(ctx, *getGroup)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error getting group: %v\n", err)
-			cancel()
-			clientMgr.Close()
-			os.Exit(1)
+			exitCode = 1
+			return
 		}
 		data, _ := json.MarshalIndent(detail, "", "  ")
 		fmt.Println(string(data))
@@ -147,11 +153,13 @@ func main() {
 	// Run MCP over HTTP/SSE if --http is specified, otherwise Stdio
 	if *httpAddr != "" {
 		token := strings.TrimSpace(*httpToken)
+		tokenSource := "--token flag"
 		if token == "" {
 			token = strings.TrimSpace(os.Getenv("WHATSAPP_MCP_TOKEN"))
+			tokenSource = "WHATSAPP_MCP_TOKEN env"
 		}
 		if token == "" {
-			tokenPath := filepath.Join(baseDir, ".mcp_token")
+			tokenSource = tokenPath
 			if b, err := os.ReadFile(tokenPath); err == nil {
 				token = strings.TrimSpace(string(b))
 			}
@@ -159,15 +167,18 @@ func main() {
 				buf := make([]byte, 24)
 				if _, err := rand.Read(buf); err != nil {
 					fmt.Fprintf(os.Stderr, "Failed generating bearer token: %v\n", err)
-					os.Exit(1)
+					exitCode = 1
+					return
 				}
 				token = "wmcp_" + hex.EncodeToString(buf)
 				if err := os.WriteFile(tokenPath, []byte(token+"\n"), 0600); err != nil {
 					fmt.Fprintf(os.Stderr, "Warning: failed persisting bearer token to %s: %v\n", tokenPath, err)
+				} else {
+					fmt.Fprintf(os.Stderr, "Generated new Bearer token and saved to %s (mode 0600)\n", tokenPath)
 				}
 			}
 		}
-		fmt.Fprintf(os.Stderr, "Bearer Token: %s\n", token)
+		fmt.Fprintf(os.Stderr, "Bearer auth enabled (source: %s)\n", tokenSource)
 		if err := server.RunHTTPWithContext(ctx, mcpServer, *httpAddr, token); err != nil {
 			fmt.Fprintf(os.Stderr, "MCP HTTP server exited with error: %v\n", err)
 			return

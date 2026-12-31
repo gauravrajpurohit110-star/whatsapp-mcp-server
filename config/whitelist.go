@@ -6,18 +6,26 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"regexp"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"whatsapp-mcp/internal/util"
 )
 
 type ContactPermission struct {
-	Name            string `json:"name"`
-	AlwaysAllowRead bool   `json:"always_allow_read"`
-	AlwaysAllowSend bool   `json:"always_allow_send"`
+	Name                 string `json:"name"`
+	AlwaysAllowRead      bool   `json:"always_allow_read"`
+	AlwaysAllowSend      bool   `json:"always_allow_send"`
+	AlwaysAllowSendFiles bool   `json:"always_allow_send_files,omitempty"`
+}
+
+type rawWhitelist struct {
+	AllowAllGroupsRead bool                         `json:"allow_all_groups_read"`
+	Contacts           map[string]ContactPermission `json:"contacts"`
 }
 
 type WhitelistConfig struct {
@@ -26,61 +34,48 @@ type WhitelistConfig struct {
 	mu                 sync.RWMutex
 }
 
-var (
-	nonDigitsRegex = regexp.MustCompile(`\D`)
-	popupMu        sync.Mutex
-)
+var popupMu sync.Mutex
 
-// NormalizePhone strips non-digits and prepends a default country code to 10-digit local numbers.
-// Set WHATSAPP_DEFAULT_COUNTRY_CODE="" to disable automatic prefixing, or e.g. "1" / "44" / "91".
+// NormalizePhone strips AD suffixes, domain suffixes, and non-digits.
+// Set WHATSAPP_DEFAULT_COUNTRY_CODE (e.g. "91" or "1") to auto-prefix 10-digit local numbers.
 func NormalizePhone(phone string) string {
-	clean := nonDigitsRegex.ReplaceAllString(phone, "")
-	if len(clean) == 10 {
-		cc := "91"
-		if envCC, ok := os.LookupEnv("WHATSAPP_DEFAULT_COUNTRY_CODE"); ok {
-			cc = nonDigitsRegex.ReplaceAllString(envCC, "")
-		}
-		if cc != "" {
-			clean = cc + clean
-		}
-	}
-	return clean
+	return util.NormalizePhone(phone)
 }
 
-func isSpecialJID(target string) bool {
-	lower := strings.ToLower(strings.TrimSpace(target))
-	return strings.HasSuffix(lower, "@g.us") ||
-		strings.HasSuffix(lower, "@newsletter") ||
-		lower == "status@broadcast" ||
-		strings.HasSuffix(lower, "@broadcast")
+func isSpecialJID(target string) bool { return util.IsSpecialJID(target) }
+func isGroupJID(target string) bool   { return util.IsGroupJID(target) }
+func isLIDJID(target string) bool     { return util.IsLIDJID(target) }
+func isPhoneLike(target string) bool  { return util.IsPhoneLike(target) }
+
+func canonicalKey(key string) string {
+	trimmed := util.StripADDevice(key)
+	if isPhoneLike(trimmed) {
+		return NormalizePhone(trimmed)
+	}
+	return trimmed
 }
 
-func isGroupJID(target string) bool {
-	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(target)), "@g.us")
+// Snapshot returns a race-free deep copy of the whitelist configuration.
+func (w *WhitelistConfig) Snapshot() WhitelistConfig {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	copied := make(map[string]ContactPermission, len(w.Contacts))
+	for k, v := range w.Contacts {
+		copied[k] = v
+	}
+	return WhitelistConfig{
+		AllowAllGroupsRead: w.AllowAllGroupsRead,
+		Contacts:           copied,
+	}
 }
 
-func isLIDJID(target string) bool {
-	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(target)), "@lid")
-}
-
-func isPhoneLike(target string) bool {
-	trimmed := strings.TrimSpace(target)
-	if trimmed == "" || isSpecialJID(trimmed) || isLIDJID(trimmed) {
-		return false
-	}
-	// Strip optional @s.whatsapp.net suffix
-	if idx := strings.Index(strings.ToLower(trimmed), "@s.whatsapp.net"); idx != -1 {
-		trimmed = trimmed[:idx]
-	} else if strings.Contains(trimmed, "@") {
-		return false
-	}
-	// Require every character to be a digit or common phone punctuation
-	for _, r := range trimmed {
-		if (r < '0' || r > '9') && r != '+' && r != '-' && r != ' ' && r != '(' && r != ')' {
-			return false
-		}
-	}
-	return len(nonDigitsRegex.ReplaceAllString(trimmed, "")) >= 7
+// MarshalJSON locks the whitelist while copying Contacts so concurrent marshaling is race-free.
+func (w *WhitelistConfig) MarshalJSON() ([]byte, error) {
+	snap := w.Snapshot()
+	return json.Marshal(rawWhitelist{
+		AllowAllGroupsRead: snap.AllowAllGroupsRead,
+		Contacts:           snap.Contacts,
+	})
 }
 
 func LoadWhitelist(path string) (*WhitelistConfig, error) {
@@ -97,43 +92,89 @@ func LoadWhitelist(path string) (*WhitelistConfig, error) {
 		return nil, err
 	}
 
-	if err := json.Unmarshal(data, cfg); err != nil {
+	var raw rawWhitelist
+	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, fmt.Errorf("error parsing whitelist json: %w", err)
 	}
 
-	if cfg.Contacts == nil {
-		cfg.Contacts = make(map[string]ContactPermission)
+	cfg.AllowAllGroupsRead = raw.AllowAllGroupsRead
+	if raw.Contacts != nil {
+		for k, v := range raw.Contacts {
+			ck := canonicalKey(k)
+			if ck == "" {
+				continue
+			}
+			// Keep existing normalized key if already set; otherwise store under canonical key
+			if _, exists := cfg.Contacts[ck]; !exists {
+				cfg.Contacts[ck] = v
+			} else if strings.TrimSpace(k) == ck {
+				cfg.Contacts[ck] = v
+			}
+		}
 	}
 	return cfg, nil
 }
 
-func (w *WhitelistConfig) Save(path string) error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	data, err := json.MarshalIndent(w, "", "  ")
+func (w *WhitelistConfig) saveLocked(path string) error {
+	data, err := json.MarshalIndent(rawWhitelist{
+		AllowAllGroupsRead: w.AllowAllGroupsRead,
+		Contacts:           w.Contacts,
+	}, "", "  ")
 	if err != nil {
 		return err
 	}
 
-	tmpFile := path + ".tmp"
-	if err := os.WriteFile(tmpFile, data, 0600); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+
+	tmp, err := os.CreateTemp(dir, "whitelist-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+
+	if err := tmp.Chmod(0600); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
 		return err
 	}
 
 	var renameErr error
 	for attempt := 0; attempt < 3; attempt++ {
-		if renameErr = os.Rename(tmpFile, path); renameErr == nil {
+		if renameErr = os.Rename(tmpName, path); renameErr == nil {
 			return nil
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	_ = os.Remove(tmpFile)
+	_ = os.Remove(tmpName)
 	return renameErr
 }
 
+func (w *WhitelistConfig) Save(path string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.saveLocked(path)
+}
+
 func (w *WhitelistConfig) findContactLocked(target string) (string, *ContactPermission) {
-	trimmed := strings.TrimSpace(target)
+	trimmed := util.StripADDevice(target)
 	if trimmed == "" {
 		return "", nil
 	}
@@ -144,7 +185,6 @@ func (w *WhitelistConfig) findContactLocked(target string) (string, *ContactPerm
 		cleanTarget = NormalizePhone(trimmed)
 	}
 
-	// Exact key / normalized phone match first
 	if info, ok := w.Contacts[trimmed]; ok {
 		infCopy := info
 		return trimmed, &infCopy
@@ -161,7 +201,7 @@ func (w *WhitelistConfig) findContactLocked(target string) (string, *ContactPerm
 			continue
 		}
 		if strings.EqualFold(key, trimmed) ||
-			(cleanTarget != "" && len(cleanTarget) >= 10 && key == cleanTarget) ||
+			(cleanTarget != "" && len(cleanTarget) >= 7 && canonicalKey(key) == cleanTarget) ||
 			(!isJID && lowerTarget != "" && info.Name != "" && strings.EqualFold(info.Name, lowerTarget)) {
 			infCopy := info
 			return key, &infCopy
@@ -170,68 +210,140 @@ func (w *WhitelistConfig) findContactLocked(target string) (string, *ContactPerm
 	return "", nil
 }
 
+func (w *WhitelistConfig) findMatchingKeysLocked(targets ...string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, t := range targets {
+		trimmed := util.StripADDevice(t)
+		if trimmed == "" {
+			continue
+		}
+		clean := ""
+		if isPhoneLike(trimmed) {
+			clean = NormalizePhone(trimmed)
+		}
+		for key := range w.Contacts {
+			if seen[key] {
+				continue
+			}
+			if strings.EqualFold(key, trimmed) || (clean != "" && len(clean) >= 7 && canonicalKey(key) == clean) {
+				seen[key] = true
+				out = append(out, key)
+			}
+		}
+	}
+	return out
+}
+
 // IsReadAllowed checks without prompting whether reading a chat is pre-approved.
-// Used to filter search_messages, get_unread_messages, and list_recent_chats safely.
 func (w *WhitelistConfig) IsReadAllowed(target string) bool {
+	return w.IsReadAllowedAny(target)
+}
+
+// IsReadAllowedAny checks without prompting whether any alias of a chat is pre-approved for reading.
+func (w *WhitelistConfig) IsReadAllowedAny(targets ...string) bool {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 
-	if isGroupJID(target) {
-		return w.AllowAllGroupsRead
+	for _, t := range targets {
+		if isGroupJID(t) {
+			return w.AllowAllGroupsRead
+		}
 	}
-
-	_, info := w.findContactLocked(target)
-	return info != nil && info.AlwaysAllowRead
+	for _, t := range targets {
+		if _, info := w.findContactLocked(t); info != nil && info.AlwaysAllowRead {
+			return true
+		}
+	}
+	return false
 }
 
 // PromptFunc can be overridden in tests to avoid spawning a desktop dialog.
 var PromptFunc = promptGuardrailPopup
 
-// CheckPermission enforces strict guardrails for read_chat, send_message, and update_whitelist.
-// - Group reads are allowed if AllowAllGroupsRead is true.
-// - Private 1-on-1 reads and all sends require AlwaysAllow* or interactive user approval.
-// - update_whitelist always requires interactive user approval (cannot self-grant).
+// CheckPermission enforces strict guardrails for read_chat, send_message, send_document, write_file, and update_whitelist.
 func (w *WhitelistConfig) CheckPermission(action string, target string, preview string, whitelistPath string) (bool, string) {
-	return w.CheckPermissionWithDisplayName(action, target, "", preview, whitelistPath)
+	return w.CheckPermissionWithAliases(action, target, nil, "", preview, whitelistPath)
 }
 
-// CheckPermissionWithDisplayName is identical to CheckPermission but displays a resolved
-// human-readable contact/group name in the approval popup even for unlisted contacts.
+// CheckPermissionWithDisplayName displays a resolved human-readable contact/group name in the popup.
 func (w *WhitelistConfig) CheckPermissionWithDisplayName(action string, target string, displayHint string, preview string, whitelistPath string) (bool, string) {
-	trimmedTarget := strings.TrimSpace(target)
+	return w.CheckPermissionWithAliases(action, target, nil, displayHint, preview, whitelistPath)
+}
+
+// CheckPermissionWithAliases checks permissions across target and all resolved @lid/@s.whatsapp.net aliases.
+// - read_chat on groups is allowed when AllowAllGroupsRead is true.
+// - send_document checks AlwaysAllowSendFiles (never covered by plain text AlwaysAllowSend).
+// - write_file and update_whitelist can never be permanently bypassed via whitelist entries.
+func (w *WhitelistConfig) CheckPermissionWithAliases(action string, target string, aliases []string, displayHint string, preview string, whitelistPath string) (bool, string) {
+	trimmedTarget := util.StripADDevice(target)
 	if trimmedTarget == "" {
 		return false, "Empty target denied by guardrail."
 	}
 
+	candidates := make([]string, 0, len(aliases)+1)
+	candidates = append(candidates, trimmedTarget)
+	for _, a := range aliases {
+		if s := util.StripADDevice(a); s != "" && s != trimmedTarget {
+			candidates = append(candidates, s)
+		}
+	}
+
 	w.mu.RLock()
 	isGroup := isGroupJID(trimmedTarget)
-
 	if action == "read_chat" && isGroup && w.AllowAllGroupsRead {
 		w.mu.RUnlock()
 		return true, "Group reading is unconditionally allowed."
 	}
 
-	matchedKey, contactInfo := w.findContactLocked(trimmedTarget)
-	displayName := strings.TrimSpace(displayHint)
-	if contactInfo != nil && strings.TrimSpace(contactInfo.Name) != "" {
-		displayName = strings.TrimSpace(contactInfo.Name)
+	var matchedKey string
+	var contactInfo *ContactPermission
+	for _, c := range candidates {
+		if k, info := w.findContactLocked(c); info != nil {
+			matchedKey = k
+			contactInfo = info
+			break
+		}
+	}
+
+	realName := strings.TrimSpace(displayHint)
+	savedName := ""
+	if contactInfo != nil {
+		savedName = strings.TrimSpace(contactInfo.Name)
+	}
+	displayName := realName
+	if savedName != "" {
+		if realName != "" && !strings.EqualFold(savedName, realName) {
+			displayName = fmt.Sprintf("%s (WA: %s)", savedName, realName)
+		} else {
+			displayName = savedName
+		}
 	}
 	if displayName == "" {
 		displayName = trimmedTarget
 	}
+
 	if contactInfo != nil {
-		if action == "read_chat" && contactInfo.AlwaysAllowRead {
-			w.mu.RUnlock()
-			return true, fmt.Sprintf("Always allowed reading for %s.", displayName)
-		}
-		if action == "send_message" && contactInfo.AlwaysAllowSend {
-			w.mu.RUnlock()
-			return true, fmt.Sprintf("Always allowed sending to %s.", displayName)
+		switch action {
+		case "read_chat":
+			if contactInfo.AlwaysAllowRead {
+				w.mu.RUnlock()
+				return true, fmt.Sprintf("Always allowed reading for %s.", displayName)
+			}
+		case "send_message":
+			if contactInfo.AlwaysAllowSend {
+				w.mu.RUnlock()
+				return true, fmt.Sprintf("Always allowed sending to %s.", displayName)
+			}
+		case "send_document":
+			if contactInfo.AlwaysAllowSendFiles {
+				w.mu.RUnlock()
+				return true, fmt.Sprintf("Always allowed sending files to %s.", displayName)
+			}
 		}
 	}
 	w.mu.RUnlock()
 
-	// Not pre-approved: prompt user via Windows Guardrail popup
 	decision := PromptFunc(action, displayName, trimmedTarget, preview)
 	switch decision {
 	case "once":
@@ -240,33 +352,48 @@ func (w *WhitelistConfig) CheckPermissionWithDisplayName(action string, target s
 		if action == "update_whitelist" {
 			return true, "Whitelist permission change approved by user."
 		}
+		if action == "write_file" {
+			// Custom write destinations are strictly one-time approval.
+			return true, "Custom download path approved for this request only."
+		}
+
 		storeKey := matchedKey
 		if storeKey == "" {
-			if isSpecialJID(trimmedTarget) || isLIDJID(trimmedTarget) {
-				storeKey = trimmedTarget
-			} else if isPhoneLike(trimmedTarget) {
-				storeKey = NormalizePhone(trimmedTarget)
-			} else {
-				storeKey = trimmedTarget
-			}
+			storeKey = canonicalKey(trimmedTarget)
 		}
 
-		// Snapshot previous state so we can roll back if persisting to disk fails
-		w.mu.RLock()
+		// Store real contact name when known; leave blank rather than persisting a raw JID/phone as name.
+		persistName := realName
+		if persistName == "" {
+			persistName = savedName
+		}
+		if persistName == trimmedTarget || persistName == formatDisplayTarget(trimmedTarget) {
+			persistName = ""
+		}
+
+		// Atomic snapshot -> update -> save -> rollback under a single lock.
+		w.mu.Lock()
 		prev, hadPrev := w.Contacts[storeKey]
-		w.mu.RUnlock()
-
-		var allowRead, allowSend *bool
-		t := true
-		if action == "read_chat" {
-			allowRead = &t
-		} else if action == "send_message" {
-			allowSend = &t
+		cur := prev
+		if !hadPrev {
+			cur = ContactPermission{Name: persistName}
+		} else if persistName != "" && cur.Name == "" {
+			cur.Name = persistName
 		}
-		w.UpdateContact(storeKey, displayName, allowRead, allowSend)
+		switch action {
+		case "read_chat":
+			cur.AlwaysAllowRead = true
+		case "send_message":
+			cur.AlwaysAllowSend = true
+		case "send_document":
+			cur.AlwaysAllowSendFiles = true
+		default:
+			w.mu.Unlock()
+			return false, fmt.Sprintf("Unsupported action %q denied by guardrail.", action)
+		}
+		w.Contacts[storeKey] = cur
 		if whitelistPath != "" {
-			if err := w.Save(whitelistPath); err != nil {
-				w.mu.Lock()
+			if err := w.saveLocked(whitelistPath); err != nil {
 				if hadPrev {
 					w.Contacts[storeKey] = prev
 				} else {
@@ -276,6 +403,7 @@ func (w *WhitelistConfig) CheckPermissionWithDisplayName(action string, target s
 				return false, fmt.Sprintf("Failed to save permanent permission to whitelist: %v", err)
 			}
 		}
+		w.mu.Unlock()
 		return true, "Permission granted permanently (Always Allow Permission)."
 	case "unsupported_os":
 		return false, fmt.Sprintf("Interactive approval popup is only supported on Windows; preconfigure '%s' in whitelist.json on this platform.", displayName)
@@ -284,14 +412,23 @@ func (w *WhitelistConfig) CheckPermissionWithDisplayName(action string, target s
 	}
 }
 
-// SnapshotKey returns the canonical whitelist key and existing permission state (for rollback).
+// GetExistingName returns the currently saved alias name across target and aliases, if any.
+func (w *WhitelistConfig) GetExistingName(targets ...string) string {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	for _, t := range targets {
+		if _, info := w.findContactLocked(t); info != nil && strings.TrimSpace(info.Name) != "" {
+			return strings.TrimSpace(info.Name)
+		}
+	}
+	return ""
+}
+
+// SnapshotKey returns the canonical whitelist key and existing permission state.
 func (w *WhitelistConfig) SnapshotKey(key string) (string, ContactPermission, bool) {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
-	storeKey := strings.TrimSpace(key)
-	if isPhoneLike(storeKey) {
-		storeKey = NormalizePhone(storeKey)
-	}
+	storeKey := canonicalKey(key)
 	prev, exists := w.Contacts[storeKey]
 	return storeKey, prev, exists
 }
@@ -307,26 +444,23 @@ func (w *WhitelistConfig) RestoreKey(storeKey string, prev ContactPermission, ex
 	}
 }
 
-func (w *WhitelistConfig) UpdateContact(key, name string, allowRead, allowSend *bool) ContactPermission {
+// UpdateAndSave atomically updates a contact entry, propagates explicit revocations (false)
+// across all matching alias keys, persists to disk, and rolls back on any save error.
+func (w *WhitelistConfig) UpdateAndSave(key string, aliases []string, name string, allowRead, allowSend, allowSendFiles *bool, whitelistPath string) (ContactPermission, []string, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	storeKey := strings.TrimSpace(key)
-	if isPhoneLike(storeKey) {
-		storeKey = NormalizePhone(storeKey)
+	storeKey := canonicalKey(key)
+	prevMap := make(map[string]ContactPermission, len(w.Contacts))
+	for k, v := range w.Contacts {
+		prevMap[k] = v
 	}
 
 	cur, exists := w.Contacts[storeKey]
 	if !exists {
-		cur = ContactPermission{
-			Name:            name,
-			AlwaysAllowRead: false,
-			AlwaysAllowSend: false,
-		}
-	}
-
-	if name != "" {
-		cur.Name = name
+		cur = ContactPermission{Name: strings.TrimSpace(name)}
+	} else if trimmed := strings.TrimSpace(name); trimmed != "" {
+		cur.Name = trimmed
 	}
 	if allowRead != nil {
 		cur.AlwaysAllowRead = *allowRead
@@ -334,8 +468,54 @@ func (w *WhitelistConfig) UpdateContact(key, name string, allowRead, allowSend *
 	if allowSend != nil {
 		cur.AlwaysAllowSend = *allowSend
 	}
-
+	if allowSendFiles != nil {
+		cur.AlwaysAllowSendFiles = *allowSendFiles
+	}
 	w.Contacts[storeKey] = cur
+
+	// Propagate revocations (explicit false) across alternate alias keys (@s.whatsapp.net / @lid)
+	var revokedAliases []string
+	revoking := (allowRead != nil && !*allowRead) ||
+		(allowSend != nil && !*allowSend) ||
+		(allowSendFiles != nil && !*allowSendFiles)
+	if revoking {
+		allTargets := append([]string{key}, aliases...)
+		for _, ak := range w.findMatchingKeysLocked(allTargets...) {
+			if ak == storeKey {
+				continue
+			}
+			entry := w.Contacts[ak]
+			changed := false
+			if allowRead != nil && !*allowRead && entry.AlwaysAllowRead {
+				entry.AlwaysAllowRead = false
+				changed = true
+			}
+			if allowSend != nil && !*allowSend && entry.AlwaysAllowSend {
+				entry.AlwaysAllowSend = false
+				changed = true
+			}
+			if allowSendFiles != nil && !*allowSendFiles && entry.AlwaysAllowSendFiles {
+				entry.AlwaysAllowSendFiles = false
+				changed = true
+			}
+			if changed {
+				w.Contacts[ak] = entry
+				revokedAliases = append(revokedAliases, ak)
+			}
+		}
+	}
+
+	if whitelistPath != "" {
+		if err := w.saveLocked(whitelistPath); err != nil {
+			w.Contacts = prevMap
+			return ContactPermission{}, nil, err
+		}
+	}
+	return cur, revokedAliases, nil
+}
+
+func (w *WhitelistConfig) UpdateContact(key, name string, allowRead, allowSend *bool) ContactPermission {
+	cur, _, _ := w.UpdateAndSave(key, nil, name, allowRead, allowSend, nil, "")
 	return cur
 }
 
@@ -348,7 +528,7 @@ func truncateRunes(s string, maxRunes int) (string, bool) {
 }
 
 func formatDisplayTarget(target string) string {
-	trimmed := strings.TrimSpace(target)
+	trimmed := util.StripADDevice(target)
 	lower := strings.ToLower(trimmed)
 	if strings.HasSuffix(lower, "@s.whatsapp.net") {
 		num := trimmed[:len(trimmed)-len("@s.whatsapp.net")]
@@ -360,6 +540,16 @@ func formatDisplayTarget(target string) string {
 		return "+" + NormalizePhone(trimmed)
 	}
 	return trimmed
+}
+
+func powershellExePath() string {
+	if sysRoot := os.Getenv("SystemRoot"); sysRoot != "" {
+		candidate := filepath.Join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate
+		}
+	}
+	return "powershell"
 }
 
 func promptGuardrailPopup(action, name, target, preview string) string {
@@ -376,6 +566,7 @@ func promptGuardrailPopup(action, name, target, preview string) string {
 	cleanText := func(s string, maxRunes int) string {
 		s = strings.ReplaceAll(s, "\r\n", "\n")
 		s = strings.ReplaceAll(s, "\r", "\n")
+		s = util.SanitizeDisplayText(s)
 		total := utf8.RuneCountInString(s)
 		trimmed, cut := truncateRunes(s, maxRunes)
 		if cut {
@@ -389,26 +580,40 @@ func promptGuardrailPopup(action, name, target, preview string) string {
 	primaryLabel := "Allow Once"
 	primaryDecision := "once"
 	showAlways := true
-	if action == "send_message" {
+	switch action {
+	case "send_message":
 		badge = "SEND MESSAGE"
-		accentHex = "59,130,246" // Crisp royal blue
+		accentHex = "59,130,246"
 		primaryLabel = "Send"
-		primaryDecision = "once"
-		if strings.HasPrefix(preview, "[Document:") {
-			badge = "SEND DOCUMENT"
-		} else if strings.HasPrefix(preview, "[Voice Message]") {
+		switch {
+		case strings.HasPrefix(preview, "[Voice Message]"):
 			badge = "SEND VOICE NOTE"
+		case strings.HasPrefix(preview, "[Poll ("):
+			badge = "SEND POLL"
+		case strings.HasPrefix(preview, "[Scheduled:"):
+			badge = "SCHEDULE MESSAGE"
+		case strings.HasPrefix(preview, "[Auto-Reply Listener"):
+			badge = "AUTO-REPLY LISTENER"
 		}
-	} else if action == "update_whitelist" {
+	case "send_document":
+		badge = "SEND DOCUMENT"
+		accentHex = "245,158,11" // Amber to highlight local file upload
+		primaryLabel = "Send"
+	case "write_file":
+		badge = "CUSTOM SAVE PATH"
+		accentHex = "245,158,11"
+		primaryLabel = "Allow Once"
+		showAlways = false
+	case "update_whitelist":
 		badge = "WHITELIST CHANGE"
-		accentHex = "168,85,247" // Soft purple
+		accentHex = "168,85,247"
 		primaryLabel = "Approve"
 		primaryDecision = "always"
 		showAlways = false
 	}
 
 	cleanPreview := ""
-	if preview != "" && (action == "send_message" || action == "update_whitelist") {
+	if preview != "" && action != "read_chat" {
 		cleanPreview = cleanText(preview, 2000)
 	}
 	cleanName := strings.ReplaceAll(cleanText(name, 80), "\n", " ")
@@ -419,13 +624,12 @@ func promptGuardrailPopup(action, name, target, preview string) string {
 		showAlwaysStr = "1"
 	}
 
-	// All dynamic values are passed via environment variables, never interpolated into PowerShell code.
 	psScript := buildPopupPowerShellScript()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", psScript)
+	cmd := exec.CommandContext(ctx, powershellExePath(), "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", psScript)
 	cmd.Env = append(os.Environ(),
 		"WA_GUARD_BADGE="+badge,
 		"WA_GUARD_ACCENT="+accentHex,
@@ -494,7 +698,6 @@ $form.BackColor = $bgPage
 $form.KeyPreview = $true
 $form.ShowInTaskbar = $true
 
-# Subtle outer border
 $form.Add_Paint({
     param($s, $e)
     $pen = New-Object System.Drawing.Pen($border, 1)
@@ -502,7 +705,6 @@ $form.Add_Paint({
     $pen.Dispose()
 })
 
-# Rounded corners on Windows 11
 $form.Add_HandleCreated({
     try {
         $pref = 2
@@ -510,14 +712,12 @@ $form.Add_HandleCreated({
     } catch {}
 })
 
-# Top accent stripe
 $stripe = New-Object System.Windows.Forms.Panel
 $stripe.BackColor = $accent
 $stripe.Location = New-Object System.Drawing.Point(1, 1)
 $stripe.Size = New-Object System.Drawing.Size(($W - 2), 3)
 $form.Controls.Add($stripe)
 
-# Header bar (draggable)
 $header = New-Object System.Windows.Forms.Panel
 $header.BackColor = $bgPage
 $header.Location = New-Object System.Drawing.Point(1, 4)
@@ -574,7 +774,6 @@ $btnClose.TabStop = $false
 $btnClose.Add_Click({ $script:res = 'deny'; $form.Close() })
 $header.Controls.Add($btnClose)
 
-# Contact card (compact: name on left, phone/JID right-aligned on same row)
 $cardW = $W - 28
 $card = New-Object System.Windows.Forms.Panel
 $card.BackColor = $bgCard
@@ -621,7 +820,6 @@ if ($showSub) {
     $card.Controls.Add($lblSub)
 }
 
-# Message preview (when applicable)
 $btnY = 104
 if ($hasPrev) {
     $prevBox = New-Object System.Windows.Forms.Panel
@@ -660,7 +858,6 @@ if ($hasPrev) {
     $btnY = 192
 }
 
-# Countdown hairline
 $barBg = New-Object System.Windows.Forms.Panel
 $barBg.BackColor = [System.Drawing.Color]::FromArgb(35, 38, 54)
 $barBg.Location = New-Object System.Drawing.Point(1, ($H - 3))
@@ -719,7 +916,6 @@ if ($showAlways) {
     $form.Controls.Add($btnDeny)
 }
 
-# Security: Escape denies; Enter never accidentally sends or approves.
 $form.Add_KeyDown({
     param($s, $e)
     if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape) {
@@ -744,16 +940,6 @@ $timer.Add_Tick({
 $form.Add_Shown({
     $form.ActiveControl = $lblTitle
     $form.Activate()
-    if ($env:WA_GUARD_SCREENSHOT) {
-        Start-Sleep -Milliseconds 150
-        $bmp = New-Object System.Drawing.Bitmap($form.Width, $form.Height)
-        $form.DrawToBitmap($bmp, (New-Object System.Drawing.Rectangle(0, 0, $form.Width, $form.Height)))
-        $bmp.Save($env:WA_GUARD_SCREENSHOT, [System.Drawing.Imaging.ImageFormat]::Png)
-        $bmp.Dispose()
-        $script:res = 'deny'
-        $form.Close()
-        return
-    }
     $timer.Start()
 })
 $form.Add_FormClosed({ $timer.Stop(); $timer.Dispose() })

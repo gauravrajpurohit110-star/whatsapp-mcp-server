@@ -3,10 +3,10 @@ package store
 import (
 	"database/sql"
 	"fmt"
-	"os"
-	"regexp"
 	"strings"
 	"time"
+
+	"whatsapp-mcp/internal/util"
 )
 
 type MessageRecord struct {
@@ -48,39 +48,16 @@ type MessageStore struct {
 	db *sql.DB
 }
 
-var (
-	storeNonDigits = regexp.MustCompile(`\D`)
-	likeEscaper    = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
-)
-
 func escapeLike(s string) string {
-	return likeEscaper.Replace(s)
+	return util.EscapeLike(s)
 }
 
 func normalizeStorePhone(clean string) string {
-	digits := storeNonDigits.ReplaceAllString(clean, "")
-	if len(digits) == 10 {
-		cc := "91"
-		if envCC, ok := os.LookupEnv("WHATSAPP_DEFAULT_COUNTRY_CODE"); ok {
-			cc = storeNonDigits.ReplaceAllString(envCC, "")
-		}
-		if cc != "" {
-			digits = cc + digits
-		}
-	}
-	return digits
+	return util.NormalizePhone(clean)
 }
 
 func isStorePhoneLike(clean string) bool {
-	if clean == "" || strings.Contains(clean, "@") {
-		return false
-	}
-	for _, r := range clean {
-		if (r < '0' || r > '9') && r != '+' && r != '-' && r != ' ' && r != '(' && r != ')' {
-			return false
-		}
-	}
-	return len(storeNonDigits.ReplaceAllString(clean, "")) >= 7
+	return util.IsPhoneLike(clean)
 }
 
 func NewMessageStore(db *sql.DB) (*MessageStore, error) {
@@ -120,6 +97,8 @@ func (s *MessageStore) initTables() error {
 			send_at INTEGER NOT NULL,
 			status TEXT NOT NULL DEFAULT 'pending',
 			error TEXT NOT NULL DEFAULT '',
+			attempts INTEGER NOT NULL DEFAULT 0,
+			next_attempt_at INTEGER NOT NULL DEFAULT 0,
 			created_at INTEGER NOT NULL
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_mcp_sched_due ON mcp_scheduled_messages (status, send_at ASC);`,
@@ -143,7 +122,15 @@ func (s *MessageStore) initTables() error {
 		return fmt.Errorf("failed migrating mcp_messages.media_info: %w", err2)
 	}
 
-	_, _ = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_mcp_chat_unread ON mcp_messages (chat_jid, is_read, timestamp DESC);`)
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_mcp_chat_unread ON mcp_messages (chat_jid, is_read, timestamp DESC);`); err != nil {
+		return fmt.Errorf("failed creating idx_mcp_chat_unread: %w", err)
+	}
+	if _, err := s.db.Exec(`ALTER TABLE mcp_scheduled_messages ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;`); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+		return fmt.Errorf("failed migrating mcp_scheduled_messages.attempts: %w", err)
+	}
+	if _, err := s.db.Exec(`ALTER TABLE mcp_scheduled_messages ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0;`); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+		return fmt.Errorf("failed migrating mcp_scheduled_messages.next_attempt_at: %w", err)
+	}
 	return nil
 }
 
@@ -342,7 +329,7 @@ func (s *MessageStore) lookupLIDMappings(identifiers ...string) []string {
 // ResolveJIDAliases resolves a phone number, JID, @lid, or contact/group name to all known JID aliases.
 // Safe for SetMaxOpenConns(1): never issues nested queries while sql.Rows is open.
 func (s *MessageStore) ResolveJIDAliases(target string) []string {
-	clean := strings.TrimSpace(target)
+	clean := util.StripADDevice(target)
 	if clean == "" {
 		return nil
 	}
@@ -350,7 +337,7 @@ func (s *MessageStore) ResolveJIDAliases(target string) []string {
 	seen := make(map[string]bool)
 	var aliases []string
 	addAlias := func(j string) {
-		j = strings.TrimSpace(j)
+		j = util.StripADDevice(j)
 		if j != "" && !seen[j] {
 			seen[j] = true
 			aliases = append(aliases, j)
@@ -363,13 +350,13 @@ func (s *MessageStore) ResolveJIDAliases(target string) []string {
 	var digits string
 	if isStorePhoneLike(clean) {
 		digits = normalizeStorePhone(clean)
-		if len(digits) >= 10 {
+		if len(digits) >= 7 {
 			addAlias(digits + "@s.whatsapp.net")
 		}
 	} else if strings.HasSuffix(strings.ToLower(clean), "@s.whatsapp.net") {
-		userPart := strings.Split(clean, "@")[0]
+		userPart := util.StripADDevice(strings.Split(clean, "@")[0])
 		digits = normalizeStorePhone(userPart)
-		if len(digits) >= 10 {
+		if len(digits) >= 7 {
 			addAlias(digits + "@s.whatsapp.net")
 		}
 	}
@@ -445,6 +432,7 @@ func (s *MessageStore) ResolvePermissionTargets(target string) []string {
 	}
 
 	// Direct JID or phone number: resolve lid <-> pn directly
+	clean = util.StripADDevice(clean)
 	if strings.Contains(clean, "@") || isStorePhoneLike(clean) {
 		return s.ResolveJIDAliases(clean)
 	}
@@ -546,9 +534,7 @@ func (s *MessageStore) queryNameMatches(clean string, exact bool) []string {
 }
 
 func (s *MessageStore) GetChatMessages(target string, limit int, unreadOnly bool) ([]MessageRecord, error) {
-	if limit <= 0 || limit > 200 {
-		limit = 20
-	}
+	limit = util.ClampLimit(limit, 20, 200)
 
 	aliases := s.ResolveJIDAliases(target)
 	records := make([]MessageRecord, 0)
@@ -572,10 +558,13 @@ func (s *MessageStore) GetChatMessages(target string, limit int, unreadOnly bool
 		unreadFilter = " AND is_read = 0 AND is_from_me = 0"
 	}
 
-	// Only match sender_jid for 1-on-1 chats so querying a contact does not pull their messages from unrelated groups.
+	// Only match sender_jid for 1-on-1 chats so querying a contact does not pull their messages from unrelated groups,
+	// and exclude status@broadcast / @newsletter on legacy databases.
 	query := fmt.Sprintf(`SELECT id, chat_jid, sender_jid, sender_name, text, timestamp, is_from_me, is_group, is_read, (media_info != '') as has_media
 		FROM mcp_messages
-		WHERE (chat_jid IN (%s) OR (is_group = 0 AND sender_jid IN (%s)))%s
+		WHERE (chat_jid IN (%s) OR (is_group = 0 AND sender_jid IN (%s)))
+			AND chat_jid != 'status@broadcast'
+			AND chat_jid NOT LIKE '%%@newsletter'%s
 		ORDER BY timestamp DESC LIMIT ?;`, placeholders, placeholders, unreadFilter)
 	args = append(args, limit)
 
@@ -604,9 +593,7 @@ func (s *MessageStore) GetUnreadMessages(limit int) ([]MessageRecord, error) {
 // GetUnreadMessagesFiltered scans unread messages in pages (excluding status@broadcast and @newsletter)
 // and collects up to `limit` rows that pass allowFn, preventing post-LIMIT empty results.
 func (s *MessageStore) GetUnreadMessagesFiltered(limit int, allowFn func(chatJID string) bool) ([]MessageRecord, error) {
-	if limit <= 0 || limit > 200 {
-		limit = 50
-	}
+	limit = util.ClampLimit(limit, 50, 200)
 
 	records := make([]MessageRecord, 0)
 	const batchSize = 200
@@ -668,9 +655,7 @@ func (s *MessageStore) SearchMessages(term string, limit int) ([]MessageRecord, 
 // SearchMessagesFiltered searches message text safely (escaping LIKE wildcards, excluding status@broadcast/@newsletter)
 // and collects up to `limit` rows passing allowFn.
 func (s *MessageStore) SearchMessagesFiltered(term string, limit int, allowFn func(chatJID string) bool) ([]MessageRecord, error) {
-	if limit <= 0 || limit > 100 {
-		limit = 20
-	}
+	limit = util.ClampLimit(limit, 20, 100)
 
 	records := make([]MessageRecord, 0)
 	pattern := "%" + escapeLike(term) + "%"
@@ -727,9 +712,7 @@ func (s *MessageStore) SearchMessagesFiltered(term string, limit int, allowFn fu
 }
 
 func (s *MessageStore) GetRecentChats(limit int, unreadOnly bool) ([]RecentChat, error) {
-	if limit <= 0 || limit > 50 {
-		limit = 15
-	}
+	limit = util.ClampLimit(limit, 15, 50)
 
 	unreadWhere := ""
 	if unreadOnly {
@@ -801,20 +784,22 @@ func (s *MessageStore) GetTotalUnreadCount() (int, error) {
 
 // ScheduledMessage represents a persisted outgoing message scheduled for future delivery.
 type ScheduledMessage struct {
-	ID           string    `json:"id"`
-	RecipientJID string    `json:"recipient_jid"`
-	DisplayName  string    `json:"display_name,omitempty"`
-	Message      string    `json:"message"`
-	SendAt       time.Time `json:"send_at"`
-	Status       string    `json:"status"` // pending, sent, cancelled, failed
-	Error        string    `json:"error,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
+	ID            string    `json:"id"`
+	RecipientJID  string    `json:"recipient_jid"`
+	DisplayName   string    `json:"display_name,omitempty"`
+	Message       string    `json:"message"`
+	SendAt        time.Time `json:"send_at"`
+	Status        string    `json:"status"` // pending, sending, sent, cancelled, expired, failed
+	Error         string    `json:"error,omitempty"`
+	Attempts      int       `json:"attempts"`
+	NextAttemptAt time.Time `json:"next_attempt_at,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
 }
 
 func (s *MessageStore) AddScheduledMessage(rec *ScheduledMessage) error {
 	_, err := s.db.Exec(
-		`INSERT INTO mcp_scheduled_messages (id, recipient_jid, display_name, message, send_at, status, error, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO mcp_scheduled_messages (id, recipient_jid, display_name, message, send_at, status, error, attempts, next_attempt_at, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		rec.ID,
 		rec.RecipientJID,
 		rec.DisplayName,
@@ -822,27 +807,27 @@ func (s *MessageStore) AddScheduledMessage(rec *ScheduledMessage) error {
 		rec.SendAt.Unix(),
 		rec.Status,
 		rec.Error,
+		rec.Attempts,
+		0,
 		rec.CreatedAt.Unix(),
 	)
 	return err
 }
 
 func (s *MessageStore) ListScheduledMessages(statusFilter string, limit int) ([]ScheduledMessage, error) {
-	if limit <= 0 || limit > 100 {
-		limit = 25
-	}
+	limit = util.ClampLimit(limit, 25, 100)
 	sf := strings.ToLower(strings.TrimSpace(statusFilter))
 	var rows *sql.Rows
 	var err error
 	if sf == "" || sf == "all" {
 		rows, err = s.db.Query(
-			`SELECT id, recipient_jid, display_name, message, send_at, status, error, created_at
+			`SELECT id, recipient_jid, display_name, message, send_at, status, error, attempts, next_attempt_at, created_at
 			 FROM mcp_scheduled_messages ORDER BY send_at ASC LIMIT ?`,
 			limit,
 		)
 	} else {
 		rows, err = s.db.Query(
-			`SELECT id, recipient_jid, display_name, message, send_at, status, error, created_at
+			`SELECT id, recipient_jid, display_name, message, send_at, status, error, attempts, next_attempt_at, created_at
 			 FROM mcp_scheduled_messages WHERE status = ? ORDER BY send_at ASC LIMIT ?`,
 			sf, limit,
 		)
@@ -855,11 +840,14 @@ func (s *MessageStore) ListScheduledMessages(statusFilter string, limit int) ([]
 	out := make([]ScheduledMessage, 0)
 	for rows.Next() {
 		var r ScheduledMessage
-		var sendAt, createdAt int64
-		if err := rows.Scan(&r.ID, &r.RecipientJID, &r.DisplayName, &r.Message, &sendAt, &r.Status, &r.Error, &createdAt); err != nil {
+		var sendAt, nextAttempt, createdAt int64
+		if err := rows.Scan(&r.ID, &r.RecipientJID, &r.DisplayName, &r.Message, &sendAt, &r.Status, &r.Error, &r.Attempts, &nextAttempt, &createdAt); err != nil {
 			return nil, err
 		}
 		r.SendAt = time.Unix(sendAt, 0)
+		if nextAttempt > 0 {
+			r.NextAttemptAt = time.Unix(nextAttempt, 0)
+		}
 		r.CreatedAt = time.Unix(createdAt, 0)
 		out = append(out, r)
 	}
@@ -880,9 +868,11 @@ func (s *MessageStore) CancelScheduledMessage(id string) (bool, error) {
 
 func (s *MessageStore) GetDueScheduledMessages(nowUnix int64) ([]ScheduledMessage, error) {
 	rows, err := s.db.Query(
-		`SELECT id, recipient_jid, display_name, message, send_at, status, error, created_at
-		 FROM mcp_scheduled_messages WHERE status = 'pending' AND send_at <= ? ORDER BY send_at ASC LIMIT 20`,
-		nowUnix,
+		`SELECT id, recipient_jid, display_name, message, send_at, status, error, attempts, next_attempt_at, created_at
+		 FROM mcp_scheduled_messages
+		 WHERE status = 'pending' AND send_at <= ? AND (next_attempt_at = 0 OR next_attempt_at <= ?)
+		 ORDER BY send_at ASC LIMIT 20`,
+		nowUnix, nowUnix,
 	)
 	if err != nil {
 		return nil, err
@@ -892,15 +882,139 @@ func (s *MessageStore) GetDueScheduledMessages(nowUnix int64) ([]ScheduledMessag
 	out := make([]ScheduledMessage, 0)
 	for rows.Next() {
 		var r ScheduledMessage
-		var sendAt, createdAt int64
-		if err := rows.Scan(&r.ID, &r.RecipientJID, &r.DisplayName, &r.Message, &sendAt, &r.Status, &r.Error, &createdAt); err != nil {
+		var sendAt, nextAttempt, createdAt int64
+		if err := rows.Scan(&r.ID, &r.RecipientJID, &r.DisplayName, &r.Message, &sendAt, &r.Status, &r.Error, &r.Attempts, &nextAttempt, &createdAt); err != nil {
 			return nil, err
 		}
 		r.SendAt = time.Unix(sendAt, 0)
+		if nextAttempt > 0 {
+			r.NextAttemptAt = time.Unix(nextAttempt, 0)
+		}
 		r.CreatedAt = time.Unix(createdAt, 0)
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// RecoverInterruptedScheduledMessages marks any rows stuck in 'sending' from a previous unclean shutdown
+// as 'failed' rather than risking duplicate sends.
+func (s *MessageStore) RecoverInterruptedScheduledMessages() (int64, error) {
+	res, err := s.db.Exec(
+		`UPDATE mcp_scheduled_messages
+		 SET status = 'failed', error = 'interrupted during previous shutdown'
+		 WHERE status = 'sending'`,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// ClaimDueScheduledMessages expires overly stale pending rows (older than maxLatenessSec)
+// and atomically claims due rows into 'sending' status inside a transaction.
+func (s *MessageStore) ClaimDueScheduledMessages(nowUnix, maxLatenessSec int64) ([]ScheduledMessage, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if maxLatenessSec > 0 {
+		cutoff := nowUnix - maxLatenessSec
+		if _, err := tx.Exec(
+			`UPDATE mcp_scheduled_messages
+			 SET status = 'expired', error = 'missed delivery window'
+			 WHERE status = 'pending' AND send_at < ?`,
+			cutoff,
+		); err != nil {
+			return nil, err
+		}
+	}
+
+	rows, err := tx.Query(
+		`SELECT id, recipient_jid, display_name, message, send_at, status, error, attempts, next_attempt_at, created_at
+		 FROM mcp_scheduled_messages
+		 WHERE status = 'pending' AND send_at <= ? AND (next_attempt_at = 0 OR next_attempt_at <= ?)
+		 ORDER BY send_at ASC LIMIT 20`,
+		nowUnix, nowUnix,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var candidates []ScheduledMessage
+	for rows.Next() {
+		var r ScheduledMessage
+		var sendAt, nextAttempt, createdAt int64
+		if err := rows.Scan(&r.ID, &r.RecipientJID, &r.DisplayName, &r.Message, &sendAt, &r.Status, &r.Error, &r.Attempts, &nextAttempt, &createdAt); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		r.SendAt = time.Unix(sendAt, 0)
+		if nextAttempt > 0 {
+			r.NextAttemptAt = time.Unix(nextAttempt, 0)
+		}
+		r.CreatedAt = time.Unix(createdAt, 0)
+		candidates = append(candidates, r)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+
+	claimed := make([]ScheduledMessage, 0, len(candidates))
+	for _, r := range candidates {
+		res, err := tx.Exec(
+			`UPDATE mcp_scheduled_messages
+			 SET status = 'sending', attempts = attempts + 1
+			 WHERE id = ? AND status = 'pending'`,
+			r.ID,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if n, _ := res.RowsAffected(); n == 1 {
+			r.Status = "sending"
+			r.Attempts++
+			claimed = append(claimed, r)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return claimed, nil
+}
+
+// MarkScheduledMessageSent transitions a claimed message to 'sent'.
+func (s *MessageStore) MarkScheduledMessageSent(id string) error {
+	_, err := s.db.Exec(
+		`UPDATE mcp_scheduled_messages SET status = 'sent', error = '', next_attempt_at = 0 WHERE id = ?`,
+		id,
+	)
+	return err
+}
+
+// RescheduleOrFailScheduledMessage retries transient errors up to maxAttempts with backoff,
+// or marks the row 'failed' permanently once attempts are exhausted.
+func (s *MessageStore) RescheduleOrFailScheduledMessage(id string, currentAttempts, maxAttempts int, backoffSec, nowUnix int64, errMsg string) (bool, error) {
+	if maxAttempts > 0 && currentAttempts < maxAttempts {
+		nextAt := nowUnix + backoffSec
+		_, err := s.db.Exec(
+			`UPDATE mcp_scheduled_messages
+			 SET status = 'pending', error = ?, next_attempt_at = ?
+			 WHERE id = ? AND status = 'sending'`,
+			errMsg, nextAt, id,
+		)
+		return true, err
+	}
+	_, err := s.db.Exec(
+		`UPDATE mcp_scheduled_messages
+		 SET status = 'failed', error = ?, next_attempt_at = 0
+		 WHERE id = ?`,
+		errMsg, id,
+	)
+	return false, err
 }
 
 func (s *MessageStore) UpdateScheduledMessageStatus(id, status, errMsg string) error {

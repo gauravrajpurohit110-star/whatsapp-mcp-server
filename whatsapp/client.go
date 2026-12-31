@@ -5,13 +5,16 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"mime"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -31,19 +34,25 @@ import (
 
 	_ "github.com/mattn/go-sqlite3"
 	"whatsapp-mcp/config"
+	"whatsapp-mcp/internal/util"
 	mcpStore "whatsapp-mcp/store"
 )
 
 type ClientManager struct {
-	WAClient      *whatsmeow.Client
-	Container     *sqlstore.Container
-	DB            *sql.DB
-	MsgStore      *mcpStore.MessageStore
-	Connected     bool
-	DBPath        string
-	mu            sync.RWMutex
-	historySyncCh chan string
-	ls            *listenerState
+	WAClient        *whatsmeow.Client
+	Container       *sqlstore.Container
+	DB              *sql.DB
+	MsgStore        *mcpStore.MessageStore
+	Connected       bool
+	DBPath          string
+	mu              sync.RWMutex
+	terminalState   string
+	sensitivePaths  []string
+	historyMu       sync.Mutex
+	historyWaiters  map[string][]chan struct{}
+	ls              *listenerState
+	bgWG            sync.WaitGroup
+	SchedulerSendFn func(ctx context.Context, recipient, message string) (*SendResult, error)
 }
 
 type SendResult struct {
@@ -66,10 +75,50 @@ type StatusInfo struct {
 	Engine         string  `json:"engine"`
 }
 
-var (
-	dsnPathEscaper = strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23")
-	likeEscaper    = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
-)
+var dsnPathEscaper = strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23")
+
+// SetSensitivePaths registers additional active runtime file paths (such as --db, --whitelist, .mcp_token)
+// so send_whatsapp_document cannot exfiltrate them even if renamed or symlinked.
+func (m *ClientManager) SetSensitivePaths(paths ...string) {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		norm := filepath.Clean(p)
+		if runtime.GOOS == "windows" {
+			norm = strings.ToLower(norm)
+		}
+		if !seen[norm] {
+			seen[norm] = true
+			out = append(out, norm)
+		}
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			rn := filepath.Clean(resolved)
+			if runtime.GOOS == "windows" {
+				rn = strings.ToLower(rn)
+			}
+			if !seen[rn] {
+				seen[rn] = true
+				out = append(out, rn)
+			}
+		}
+	}
+	for _, p := range paths {
+		add(p)
+		add(p + "-wal")
+		add(p + "-shm")
+		add(p + "-journal")
+	}
+	m.mu.Lock()
+	m.sensitivePaths = out
+	m.mu.Unlock()
+}
 
 func shouldIgnoreChat(chatJID string) bool {
 	lower := strings.ToLower(strings.TrimSpace(chatJID))
@@ -137,20 +186,25 @@ func NewClientManager(dbPath string, enableQR bool) (*ClientManager, error) {
 	client := whatsmeow.NewClient(deviceStore, logger)
 
 	mgr := &ClientManager{
-		WAClient:      client,
-		Container:     container,
-		DB:            db,
-		MsgStore:      msgStore,
-		DBPath:        absPath,
-		historySyncCh: make(chan string, 16),
+		WAClient:       client,
+		Container:      container,
+		DB:             db,
+		MsgStore:       msgStore,
+		DBPath:         absPath,
+		historyWaiters: make(map[string][]chan struct{}),
 	}
+	mgr.SetSensitivePaths(absPath)
 
 	client.AddEventHandler(mgr.handleEvent)
 
 	// If device not paired yet
 	if client.Store.ID == nil {
 		if enableQR {
-			qrChan, _ := client.GetQRChannel(context.Background())
+			qrChan, qrErr := client.GetQRChannel(context.Background())
+			if qrErr != nil {
+				_ = db.Close()
+				return nil, fmt.Errorf("failed initializing QR channel: %w", qrErr)
+			}
 			err = client.Connect()
 			if err != nil {
 				_ = db.Close()
@@ -161,10 +215,16 @@ func NewClientManager(dbPath string, enableQR bool) (*ClientManager, error) {
 					if evt.Event == "code" {
 						fmt.Fprintln(os.Stderr, "\nScan this QR code in WhatsApp to link your account:")
 						qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stderr)
-						_ = qrcode.WriteFile(evt.Code, qrcode.Medium, 256, qrPath)
-						fmt.Fprintf(os.Stderr, "QR code also saved to %s\n", qrPath)
+						if pngBytes, encErr := qrcode.Encode(evt.Code, qrcode.Medium, 256); encErr == nil {
+							if wErr := os.WriteFile(qrPath, pngBytes, 0600); wErr == nil {
+								fmt.Fprintf(os.Stderr, "QR code also saved to %s\n", qrPath)
+							}
+						}
 					} else {
 						fmt.Fprintf(os.Stderr, "QR Event: %s\n", evt.Event)
+						if evt.Event == "success" {
+							_ = os.Remove(qrPath)
+						}
 					}
 				}
 			}()
@@ -173,9 +233,8 @@ func NewClientManager(dbPath string, enableQR bool) (*ClientManager, error) {
 			return nil, fmt.Errorf("whatsapp device is not paired. Run with --pair-qr flag first")
 		}
 	} else {
-		if err := client.Connect(); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("failed connecting to whatsapp: %w", err)
+		if err := client.Connect(); err != nil && !errors.Is(err, whatsmeow.ErrAlreadyConnected) {
+			fmt.Fprintf(os.Stderr, "Warning: initial WhatsApp connection failed (will retry on demand): %v\n", err)
 		}
 	}
 
@@ -187,6 +246,7 @@ func (m *ClientManager) handleEvent(rawEvt interface{}) {
 	case *events.Connected:
 		m.mu.Lock()
 		m.Connected = true
+		m.terminalState = ""
 		m.mu.Unlock()
 		fmt.Fprintln(os.Stderr, "WhatsApp connected successfully!")
 
@@ -199,18 +259,21 @@ func (m *ClientManager) handleEvent(rawEvt interface{}) {
 	case *events.LoggedOut:
 		m.mu.Lock()
 		m.Connected = false
+		m.terminalState = fmt.Sprintf("logged out (reason: %v); re-pair using --pair-qr", evt.Reason)
 		m.mu.Unlock()
 		fmt.Fprintf(os.Stderr, "WhatsApp session logged out (reason: %v). Re-pair using --pair-qr.\n", evt.Reason)
 
 	case *events.StreamReplaced:
 		m.mu.Lock()
 		m.Connected = false
+		m.terminalState = "stream replaced by another instance; stop duplicate processes"
 		m.mu.Unlock()
 		fmt.Fprintln(os.Stderr, "WhatsApp stream replaced by another connection (stop duplicate instances).")
 
 	case *events.TemporaryBan:
 		m.mu.Lock()
 		m.Connected = false
+		m.terminalState = fmt.Sprintf("temporary ban active (code: %v, expire: %v)", evt.Code, evt.Expire)
 		m.mu.Unlock()
 		fmt.Fprintf(os.Stderr, "WhatsApp temporary ban event (code: %v, expire: %v).\n", evt.Code, evt.Expire)
 
@@ -242,7 +305,9 @@ func (m *ClientManager) handleEvent(rawEvt interface{}) {
 			IsRead:     evt.Info.IsFromMe,
 		}
 
-		_ = m.MsgStore.SaveMessageWithMedia(record, extractMediaInfoJSON(evt.Message))
+		if err := m.MsgStore.SaveMessageWithMedia(record, extractMediaInfoJSON(evt.Message)); err != nil {
+			fmt.Fprintf(os.Stderr, "[store ERROR] failed saving message %s: %v\n", evt.Info.ID, err)
+		}
 		m.ProcessListenerMessage(chatJID, evt.Info.ID, senderName, text, evt.Info.IsFromMe, evt.Info.Timestamp)
 
 	case *events.HistorySync:
@@ -251,13 +316,17 @@ func (m *ClientManager) handleEvent(rawEvt interface{}) {
 	case *events.MarkChatAsRead:
 		if evt.Action != nil && evt.Action.GetRead() {
 			aliases := m.MsgStore.ResolveJIDAliases(evt.JID.ToNonAD().String())
-			_ = m.MsgStore.MarkChatAsRead(aliases, evt.Timestamp.Unix())
+			if err := m.MsgStore.MarkChatAsRead(aliases, evt.Timestamp.Unix()); err != nil {
+				fmt.Fprintf(os.Stderr, "[store ERROR] failed marking chat read: %v\n", err)
+			}
 		}
 
 	case *events.Receipt:
 		if evt.Type == types.ReceiptTypeRead || evt.Type == types.ReceiptTypeReadSelf {
 			for _, id := range evt.MessageIDs {
-				_ = m.MsgStore.MarkMessageRead(string(id))
+				if err := m.MsgStore.MarkMessageRead(string(id)); err != nil {
+					fmt.Fprintf(os.Stderr, "[store ERROR] failed marking receipt read for %s: %v\n", id, err)
+				}
 			}
 		}
 	}
@@ -287,7 +356,9 @@ func (m *ClientManager) handleHistorySync(evt *events.HistorySync) {
 			chatName = conv.GetDisplayName()
 		}
 		unreadCount := int(conv.GetUnreadCount())
-		_ = m.MsgStore.UpsertChatMeta(chatJIDStr, chatName, unreadCount, isGroup)
+		if err := m.MsgStore.UpsertChatMeta(chatJIDStr, chatName, unreadCount, isGroup); err != nil {
+			fmt.Fprintf(os.Stderr, "[store ERROR] failed upserting chat meta %s: %v\n", chatJIDStr, err)
+		}
 
 		myJID := ""
 		if m.WAClient != nil && m.WAClient.Store != nil && m.WAClient.Store.ID != nil {
@@ -360,12 +431,11 @@ func (m *ClientManager) handleHistorySync(evt *events.HistorySync) {
 				remainingUnread--
 			}
 		}
-		_ = m.MsgStore.SaveMessagesBatch(records)
-
-		select {
-		case m.historySyncCh <- chatJIDStr:
-		default:
+		if err := m.MsgStore.SaveMessagesBatch(records); err != nil {
+			fmt.Fprintf(os.Stderr, "[store ERROR] failed saving history batch for %s: %v\n", chatJIDStr, err)
 		}
+
+		m.notifyHistoryWaiters(chatJIDStr)
 	}
 }
 
@@ -465,13 +535,14 @@ func extractMessageText(raw *waE2E.Message) string {
 }
 
 func (m *ClientManager) ParseJID(target string) (types.JID, error) {
-	clean := strings.TrimSpace(target)
-	if strings.Contains(clean, "@g.us") || strings.Contains(clean, "@s.whatsapp.net") || strings.Contains(clean, "@lid") {
+	clean := util.StripADDevice(target)
+	lower := strings.ToLower(clean)
+	if strings.HasSuffix(lower, "@g.us") || strings.HasSuffix(lower, "@s.whatsapp.net") || strings.HasSuffix(lower, "@lid") {
 		return types.ParseJID(clean)
 	}
 
 	digits := config.NormalizePhone(clean)
-	if len(digits) >= 10 {
+	if util.IsPhoneLike(clean) && len(digits) >= 7 {
 		return types.NewJID(digits, types.DefaultUserServer), nil
 	}
 
@@ -485,7 +556,7 @@ func (m *ClientManager) ParseJID(target string) (types.JID, error) {
 		clean, clean,
 	).Scan(&jidStr)
 	if err == sql.ErrNoRows {
-		pattern := "%" + likeEscaper.Replace(clean) + "%"
+		pattern := "%" + util.EscapeLike(clean) + "%"
 		err = m.DB.QueryRow(
 			`SELECT their_jid FROM whatsmeow_contacts
 			 WHERE LOWER(full_name) LIKE LOWER(?) ESCAPE '\' OR LOWER(push_name) LIKE LOWER(?) ESCAPE '\'
@@ -516,13 +587,15 @@ func (m *ClientManager) recordAndBuildResult(targetJID types.JID, resp whatsmeow
 		IsFromMe:   true,
 		IsGroup:    targetJID.Server == types.GroupServer,
 	}
-	_ = m.MsgStore.SaveMessage(rec)
+	if err := m.MsgStore.SaveMessage(rec); err != nil {
+		fmt.Fprintf(os.Stderr, "[store ERROR] failed saving sent message %s: %v\n", resp.ID, err)
+	}
 
 	return &SendResult{
 		ID:        resp.ID,
 		Recipient: targetJID.String(),
 		Timestamp: resp.Timestamp,
-		Status:    "delivered",
+		Status:    "sent",
 	}
 }
 
@@ -530,16 +603,28 @@ func (m *ClientManager) ensureConnected() error {
 	if m.WAClient == nil {
 		return fmt.Errorf("whatsapp client not initialized")
 	}
+	m.mu.RLock()
+	term := m.terminalState
+	m.mu.RUnlock()
+	if term != "" {
+		return fmt.Errorf("whatsapp connection unavailable: %s", term)
+	}
 	if m.WAClient.IsConnected() {
 		return nil
 	}
-	if err := m.WAClient.Connect(); err != nil {
+	if err := m.WAClient.Connect(); err != nil && !errors.Is(err, whatsmeow.ErrAlreadyConnected) {
 		return fmt.Errorf("whatsapp disconnected and reconnect failed: %w", err)
 	}
 	return nil
 }
 
 func (m *ClientManager) SendMessage(recipient string, text string) (*SendResult, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return m.SendMessageContext(ctx, recipient, text)
+}
+
+func (m *ClientManager) SendMessageContext(ctx context.Context, recipient string, text string) (*SendResult, error) {
 	if err := m.ensureConnected(); err != nil {
 		return nil, err
 	}
@@ -552,9 +637,9 @@ func (m *ClientManager) SendMessage(recipient string, text string) (*SendResult,
 		Conversation: proto.String(text),
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	sendCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	resp, err := m.WAClient.SendMessage(ctx, targetJID, msg)
+	resp, err := m.WAClient.SendMessage(sendCtx, targetJID, msg)
 	if err != nil {
 		return nil, fmt.Errorf("failed sending message: %w", err)
 	}
@@ -564,19 +649,88 @@ func (m *ClientManager) SendMessage(recipient string, text string) (*SendResult,
 
 const maxMediaBytes int64 = 100 * 1024 * 1024 // 100 MB
 
-func isSensitiveFile(filePath string) bool {
+func normalizeFSPath(p string) string {
+	cleaned := filepath.Clean(p)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(cleaned)
+	}
+	return cleaned
+}
+
+func (m *ClientManager) isSensitiveFilePath(realPath string) bool {
 	if v := strings.ToLower(strings.TrimSpace(os.Getenv("WHATSAPP_ALLOW_SENSITIVE_SEND"))); v == "1" || v == "true" {
 		return false
 	}
-	base := strings.ToLower(filepath.Base(filePath))
+
+	norm := normalizeFSPath(realPath)
+	m.mu.RLock()
+	extra := m.sensitivePaths
+	m.mu.RUnlock()
+	for _, sp := range extra {
+		if norm == sp {
+			return true
+		}
+	}
+
+	slash := filepath.ToSlash(strings.ToLower(realPath))
+	for _, dirToken := range []string{"/.ssh/", "/.gnupg/", "/.aws/", "/.kube/", "/.config/gcloud/"} {
+		if strings.Contains(slash, dirToken) {
+			return true
+		}
+	}
+
+	base := strings.ToLower(filepath.Base(realPath))
 	switch base {
-	case ".mcp_token", "whitelist.json", "neonize_session.sqlite3", "neonize_session.sqlite3-wal", "neonize_session.sqlite3-shm", "id_rsa", "id_ed25519", "id_ecdsa", "credentials.json":
+	case ".mcp_token", "whitelist.json", "neonize_session.sqlite3", "neonize_session.sqlite3-wal", "neonize_session.sqlite3-shm",
+		"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "credentials.json", "credentials",
+		".git-credentials", ".npmrc", ".pypirc", ".netrc", "cookies.json", "cookies.sqlite":
 		return true
 	}
-	if strings.HasPrefix(base, ".env") || strings.HasSuffix(base, ".pem") || strings.HasSuffix(base, ".key") || strings.HasSuffix(base, ".sqlite3") {
+	if strings.HasPrefix(base, ".env") ||
+		strings.HasSuffix(base, ".pem") ||
+		strings.HasSuffix(base, ".key") ||
+		strings.HasSuffix(base, ".pfx") ||
+		strings.HasSuffix(base, ".p12") ||
+		strings.HasSuffix(base, ".jks") ||
+		strings.HasSuffix(base, ".keystore") ||
+		strings.Contains(base, ".sqlite") ||
+		strings.HasSuffix(base, ".db") ||
+		strings.HasSuffix(base, ".db-wal") ||
+		strings.HasSuffix(base, ".db-shm") {
 		return true
 	}
 	return false
+}
+
+// CanonicalizeDocumentPath resolves symlinks and validates that filePath is a regular,
+// non-sensitive file within WhatsApp's 100 MB limit.
+func (m *ClientManager) CanonicalizeDocumentPath(filePath string) (string, error) {
+	trimmed := strings.TrimSpace(filePath)
+	if trimmed == "" {
+		return "", fmt.Errorf("file_path cannot be empty")
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid file path %s: %w", filePath, err)
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", fmt.Errorf("failed resolving file %s: %w", filePath, err)
+	}
+	if m.isSensitiveFilePath(resolved) {
+		return "", fmt.Errorf("blocked sending sensitive credential/session file: %s", filepath.Base(resolved))
+	}
+	fi, err := os.Stat(resolved)
+	if err != nil {
+		return "", fmt.Errorf("failed accessing file %s: %w", filePath, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("path %s is not a regular file", filePath)
+	}
+	if fi.Size() > maxMediaBytes {
+		return "", fmt.Errorf("file exceeds 100 MB WhatsApp limit (%d bytes)", fi.Size())
+	}
+	return resolved, nil
 }
 
 // SendDocument uploads a local file and sends it as a WhatsApp document message.
@@ -584,18 +738,9 @@ func (m *ClientManager) SendDocument(recipient string, filePath string, caption 
 	if err := m.ensureConnected(); err != nil {
 		return nil, err
 	}
-	if isSensitiveFile(filePath) {
-		return nil, fmt.Errorf("blocked sending sensitive credential/session file: %s", filepath.Base(filePath))
-	}
-	fi, err := os.Stat(filePath)
+	realPath, err := m.CanonicalizeDocumentPath(filePath)
 	if err != nil {
-		return nil, fmt.Errorf("failed accessing file %s: %w", filePath, err)
-	}
-	if fi.IsDir() {
-		return nil, fmt.Errorf("path %s is a directory, not a file", filePath)
-	}
-	if fi.Size() > maxMediaBytes {
-		return nil, fmt.Errorf("file exceeds 100 MB WhatsApp limit (%d bytes)", fi.Size())
+		return nil, err
 	}
 
 	targetJID, err := m.ParseJID(recipient)
@@ -603,9 +748,29 @@ func (m *ClientManager) SendDocument(recipient string, filePath string, caption 
 		return nil, err
 	}
 
-	data, err := os.ReadFile(filePath)
+	f, err := os.Open(realPath)
 	if err != nil {
-		return nil, fmt.Errorf("failed reading file %s: %w", filePath, err)
+		return nil, fmt.Errorf("failed opening file %s: %w", realPath, err)
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("failed stating file %s: %w", realPath, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("path %s is not a regular file", realPath)
+	}
+	if fi.Size() > maxMediaBytes {
+		return nil, fmt.Errorf("file exceeds 100 MB WhatsApp limit (%d bytes)", fi.Size())
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxMediaBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("failed reading file %s: %w", realPath, err)
+	}
+	if int64(len(data)) > maxMediaBytes {
+		return nil, fmt.Errorf("file exceeds 100 MB WhatsApp limit")
 	}
 
 	mimeType := mime.TypeByExtension(filepath.Ext(filePath))
@@ -752,7 +917,47 @@ func parseWavDurationAndWaveform(wavBytes []byte) (uint32, []byte) {
 	return dur, waveform
 }
 
-// SendVoiceMessage synthesizes expressive speech using Gradium Phonon (ptts.exe) with a custom voice
+// ValidateVoiceArgs prevents CLI flag injection and invalid numeric inputs for ptts.
+func ValidateVoiceArgs(voice, text string, durationDelta float64) (string, string, error) {
+	if math.IsNaN(durationDelta) || math.IsInf(durationDelta, 0) || durationDelta < -5.0 || durationDelta > 5.0 {
+		return "", "", fmt.Errorf("duration_delta must be a finite number between -5.0 and 5.0")
+	}
+
+	cleanVoice := strings.TrimSpace(voice)
+	if strings.HasPrefix(cleanVoice, "-") {
+		return "", "", fmt.Errorf("invalid voice name/path: cannot start with '-'")
+	}
+	if cleanVoice != "" && (strings.ContainsAny(cleanVoice, `/\`) || strings.HasSuffix(strings.ToLower(cleanVoice), ".safetensors")) {
+		abs, err := filepath.Abs(cleanVoice)
+		if err != nil {
+			return "", "", fmt.Errorf("invalid voice path: %w", err)
+		}
+		resolved, err := filepath.EvalSymlinks(abs)
+		if err != nil {
+			return "", "", fmt.Errorf("failed resolving voice path: %w", err)
+		}
+		if !strings.HasSuffix(strings.ToLower(resolved), ".safetensors") {
+			return "", "", fmt.Errorf("voice file must have .safetensors extension")
+		}
+		fi, err := os.Stat(resolved)
+		if err != nil || !fi.Mode().IsRegular() {
+			return "", "", fmt.Errorf("voice path must be an existing regular file")
+		}
+		cleanVoice = resolved
+	}
+
+	cleanText := strings.TrimSpace(text)
+	if cleanText == "" {
+		return "", "", fmt.Errorf("voice text cannot be empty")
+	}
+	if strings.HasPrefix(cleanText, "-") {
+		// Prevent leading '-' text from being parsed as a CLI option by any TTS binary parser
+		cleanText = " " + cleanText
+	}
+	return cleanVoice, cleanText, nil
+}
+
+// SendVoiceMessage synthesizes expressive speech using Gradium Phonon (ptts) with a custom voice
 // and sends it as a native WhatsApp PTT voice message (.ogg Opus).
 func (m *ClientManager) SendVoiceMessage(recipient string, text string, voice string, temperature float64, durationDelta float64, lang string) (*SendResult, error) {
 	if err := m.ensureConnected(); err != nil {
@@ -763,14 +968,20 @@ func (m *ClientManager) SendVoiceMessage(recipient string, text string, voice st
 		return nil, err
 	}
 
-	pttsExe := resolveToolExe("PHONON_EXE", nil, "ptts.exe")
+	pttsName := "ptts"
+	ffmpegName := "ffmpeg"
+	if runtime.GOOS == "windows" {
+		pttsName = "ptts.exe"
+		ffmpegName = "ffmpeg.exe"
+	}
+	pttsExe := resolveToolExe("PHONON_EXE", nil, pttsName)
 	if pttsExe == "" {
-		return nil, fmt.Errorf("ptts.exe not found (set PHONON_EXE env var or add ptts.exe to PATH)")
+		return nil, fmt.Errorf("%s not found (set PHONON_EXE env var or add %s to PATH)", pttsName, pttsName)
 	}
 
-	ffmpegExe := resolveToolExe("FFMPEG_EXE", nil, "ffmpeg.exe")
+	ffmpegExe := resolveToolExe("FFMPEG_EXE", nil, ffmpegName)
 	if ffmpegExe == "" {
-		return nil, fmt.Errorf("ffmpeg.exe not found (set FFMPEG_EXE env var or add ffmpeg.exe to PATH)")
+		return nil, fmt.Errorf("%s not found (set FFMPEG_EXE env var or add %s to PATH)", ffmpegName, ffmpegName)
 	}
 
 	if strings.TrimSpace(voice) == "" {
@@ -786,12 +997,26 @@ func (m *ClientManager) SendVoiceMessage(recipient string, text string, voice st
 		}
 	}
 
-	if temperature <= 0 {
+	if math.IsNaN(temperature) || math.IsInf(temperature, 0) || temperature <= 0 {
 		temperature = 0.55
 	}
 	if temperature > 1.0 {
 		temperature = 1.0
 	}
+
+	cleanText := strings.TrimSpace(text)
+	cleanText = strings.ReplaceAll(cleanText, "\u2011", "-")
+	cleanText = strings.ReplaceAll(cleanText, "\u2013", ", ")
+	cleanText = strings.ReplaceAll(cleanText, "\u2014", ", ")
+	cleanText = strings.ReplaceAll(cleanText, "\u2192", " to ")
+	cleanText = strings.ReplaceAll(cleanText, "->", " to ")
+
+	safeVoice, safeText, err := ValidateVoiceArgs(voice, cleanText, durationDelta)
+	if err != nil {
+		return nil, err
+	}
+	voice = safeVoice
+	cleanText = safeText
 
 	cleanLang := strings.ToLower(strings.TrimSpace(lang))
 	if cleanLang == "" {
@@ -945,8 +1170,9 @@ func (m *ClientManager) Close() {
 	if m.WAClient != nil {
 		m.WAClient.Disconnect()
 	}
+	m.bgWG.Wait()
 	if m.DB != nil {
-		m.DB.Close()
+		_ = m.DB.Close()
 	}
 }
 
@@ -1009,27 +1235,30 @@ func (m *ClientManager) GetGroupParticipants(ctx context.Context, target string)
 		if err != nil {
 			return nil, err
 		}
-		found := false
+		var exactMatches, partialMatches []types.JID
 		lowerTarget := strings.ToLower(strings.TrimSpace(target))
 		for _, g := range groups {
 			if strings.EqualFold(g.GroupName.Name, target) {
-				targetJID = g.JID
-				found = true
-				break
+				exactMatches = append(exactMatches, g.JID)
+			} else if strings.Contains(strings.ToLower(g.GroupName.Name), lowerTarget) {
+				partialMatches = append(partialMatches, g.JID)
 			}
 		}
-		if !found {
-			for _, g := range groups {
-				if strings.Contains(strings.ToLower(g.GroupName.Name), lowerTarget) {
-					targetJID = g.JID
-					found = true
-					break
-				}
-			}
+		matches := exactMatches
+		if len(matches) == 0 {
+			matches = partialMatches
 		}
-		if !found {
+		if len(matches) == 0 {
 			return nil, fmt.Errorf("no joined group found matching '%s'", target)
 		}
+		if len(matches) > 1 {
+			ids := make([]string, 0, len(matches))
+			for _, j := range matches {
+				ids = append(ids, j.String())
+			}
+			return nil, fmt.Errorf("ambiguous group name %q matches multiple groups (%s); pass an explicit group JID", target, strings.Join(ids, ", "))
+		}
+		targetJID = matches[0]
 	}
 
 	info, err := m.WAClient.GetGroupInfo(ctx, targetJID)
@@ -1173,14 +1402,61 @@ func extractMediaInfoJSON(raw *waE2E.Message) string {
 	return string(b)
 }
 
+func (m *ClientManager) registerHistoryWaiter(aliases []string) (chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	m.historyMu.Lock()
+	if m.historyWaiters == nil {
+		m.historyWaiters = make(map[string][]chan struct{})
+	}
+	for _, a := range aliases {
+		key := util.StripADDevice(a)
+		if key != "" {
+			m.historyWaiters[key] = append(m.historyWaiters[key], ch)
+		}
+	}
+	m.historyMu.Unlock()
+
+	cleanup := func() {
+		m.historyMu.Lock()
+		for _, a := range aliases {
+			key := util.StripADDevice(a)
+			waiters := m.historyWaiters[key]
+			kept := waiters[:0]
+			for _, w := range waiters {
+				if w != ch {
+					kept = append(kept, w)
+				}
+			}
+			if len(kept) == 0 {
+				delete(m.historyWaiters, key)
+			} else {
+				m.historyWaiters[key] = kept
+			}
+		}
+		m.historyMu.Unlock()
+	}
+	return ch, cleanup
+}
+
+func (m *ClientManager) notifyHistoryWaiters(chatJID string) {
+	key := util.StripADDevice(chatJID)
+	m.historyMu.Lock()
+	waiters := append([]chan struct{}(nil), m.historyWaiters[key]...)
+	m.historyMu.Unlock()
+	for _, ch := range waiters {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
 // RequestChatHistory triggers an on-demand history sync for a single chat using its oldest stored message as anchor.
 func (m *ClientManager) RequestChatHistory(ctx context.Context, target string, count int) (map[string]interface{}, error) {
 	if err := m.ensureConnected(); err != nil {
 		return nil, err
 	}
-	if count <= 0 || count > 500 {
-		count = 50
-	}
+	count = util.ClampLimit(count, 50, 500)
 	aliases := m.MsgStore.ResolveJIDAliases(target)
 	oldest, err := m.MsgStore.GetOldestMessageForChat(aliases)
 	if err != nil {
@@ -1201,43 +1477,23 @@ func (m *ClientManager) RequestChatHistory(ctx context.Context, target string, c
 		Timestamp: oldest.Timestamp,
 	}
 
-	// Drain any stale notifications before requesting fresh history
-	for {
-		select {
-		case <-m.historySyncCh:
-		default:
-			goto drained
-		}
-	}
-drained:
+	waitKeys := append([]string{chatJID.ToNonAD().String()}, aliases...)
+	waitCh, cleanup := m.registerHistoryWaiter(waitKeys)
+	defer cleanup()
 
 	reqMsg := m.WAClient.BuildHistorySyncRequest(msgInfo, count)
 	if _, err := m.WAClient.SendPeerMessage(ctx, reqMsg); err != nil {
 		return nil, fmt.Errorf("failed sending on-demand history sync request: %w", err)
 	}
 
-	// Wait for the matching HistorySync event (up to 10s) instead of a blind sleep
 	synced := false
-	aliasSet := make(map[string]bool, len(aliases)+1)
-	aliasSet[chatJID.ToNonAD().String()] = true
-	for _, a := range aliases {
-		aliasSet[a] = true
-	}
 	timer := time.NewTimer(10 * time.Second)
 	defer timer.Stop()
-waitLoop:
-	for {
-		select {
-		case gotChat := <-m.historySyncCh:
-			if aliasSet[gotChat] {
-				synced = true
-				break waitLoop
-			}
-		case <-timer.C:
-			break waitLoop
-		case <-ctx.Done():
-			break waitLoop
-		}
+	select {
+	case <-waitCh:
+		synced = true
+	case <-timer.C:
+	case <-ctx.Done():
 	}
 
 	updated, _ := m.MsgStore.GetChatMessages(target, count, false)
@@ -1276,11 +1532,81 @@ func sanitizeFileName(name string) string {
 	return base
 }
 
-// DownloadMedia decrypts and saves an attached file/image/video/audio from a stored message.
+func resolveThroughExistingParent(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	cur := abs
+	var tail []string
+	for {
+		resolved, rErr := filepath.EvalSymlinks(cur)
+		if rErr == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if !os.IsNotExist(rErr) {
+			return "", rErr
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(abs), nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func isWithinDir(target, baseDir string) bool {
+	nt := normalizeFSPath(target)
+	nb := normalizeFSPath(baseDir)
+	rel, err := filepath.Rel(nb, nt)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// ValidateDownloadDir resolves symlinks (including on non-existent target leaf dirs)
+// and reports whether the target lies outside the default downloads directory.
+func (m *ClientManager) ValidateDownloadDir(saveDir string, allowCustom bool) (string, bool, error) {
+	defaultDir := filepath.Join(filepath.Dir(m.DBPath), "downloads")
+	resolvedDefault, err := resolveThroughExistingParent(defaultDir)
+	if err != nil {
+		return "", false, fmt.Errorf("failed resolving default download dir: %w", err)
+	}
+	if strings.TrimSpace(saveDir) == "" {
+		return resolvedDefault, false, nil
+	}
+	resolvedTarget, err := resolveThroughExistingParent(saveDir)
+	if err != nil {
+		return "", false, fmt.Errorf("invalid save_dir %q: %w", saveDir, err)
+	}
+	isCustom := !isWithinDir(resolvedTarget, resolvedDefault)
+	if isCustom && !allowCustom {
+		return resolvedTarget, true, fmt.Errorf("custom save_dir %q outside default downloads directory requires explicit approval", resolvedTarget)
+	}
+	return resolvedTarget, isCustom, nil
+}
+
+// DownloadMedia decrypts and saves an attached file inside the default downloads directory.
 func (m *ClientManager) DownloadMedia(ctx context.Context, msgID string, saveDir string) (map[string]interface{}, error) {
+	return m.DownloadMediaWithOptions(ctx, msgID, saveDir, false)
+}
+
+// DownloadMediaWithOptions decrypts and saves an attached file.
+// Custom save_dir outside the default downloads directory is rejected unless allowCustom is true.
+func (m *ClientManager) DownloadMediaWithOptions(ctx context.Context, msgID string, saveDir string, allowCustom bool) (map[string]interface{}, error) {
 	if err := m.ensureConnected(); err != nil {
 		return nil, err
 	}
+	targetDir, _, err := m.ValidateDownloadDir(saveDir, allowCustom)
+	if err != nil {
+		return nil, err
+	}
+
 	rec, err := m.MsgStore.GetMediaInfo(msgID)
 	if err != nil {
 		return nil, fmt.Errorf("message '%s' not found: %w", msgID, err)
@@ -1293,7 +1619,7 @@ func (m *ClientManager) DownloadMedia(ctx context.Context, msgID string, saveDir
 	if err := json.Unmarshal([]byte(rec.MediaJSON), &info); err != nil {
 		return nil, fmt.Errorf("corrupt media metadata: %w", err)
 	}
-	if int64(info.FileLength) > maxMediaBytes {
+	if info.FileLength > uint64(maxMediaBytes) {
 		return nil, fmt.Errorf("media exceeds 100 MB download safety cap (%d bytes)", info.FileLength)
 	}
 
@@ -1342,11 +1668,11 @@ func (m *ClientManager) DownloadMedia(ctx context.Context, msgID string, saveDir
 	if err != nil {
 		return nil, fmt.Errorf("failed downloading media (may have expired on WhatsApp CDN): %w", err)
 	}
-
-	if strings.TrimSpace(saveDir) == "" {
-		saveDir = filepath.Join(filepath.Dir(m.DBPath), "downloads")
+	if int64(len(data)) > maxMediaBytes {
+		return nil, fmt.Errorf("downloaded media exceeds 100 MB safety cap (%d bytes)", len(data))
 	}
-	if err := os.MkdirAll(saveDir, 0755); err != nil {
+
+	if err := os.MkdirAll(targetDir, 0700); err != nil {
 		return nil, fmt.Errorf("failed creating download directory: %w", err)
 	}
 
@@ -1361,8 +1687,8 @@ func (m *ClientManager) DownloadMedia(ctx context.Context, msgID string, saveDir
 		fileName = sanitizeFileName(fmt.Sprintf("%s_%s", msgID, filepath.Base(fileName)))
 	}
 
-	outPath := filepath.Join(saveDir, fileName)
-	if err := os.WriteFile(outPath, data, 0644); err != nil {
+	outPath := filepath.Join(targetDir, fileName)
+	if err := os.WriteFile(outPath, data, 0600); err != nil {
 		return nil, fmt.Errorf("failed writing file: %w", err)
 	}
 	absOut, _ := filepath.Abs(outPath)

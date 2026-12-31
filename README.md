@@ -4,7 +4,7 @@
 
 **Connect any AI assistant to your personal WhatsApp — lightweight, local-first, and strictly permission-gated.**
 
-[![Go](https://img.shields.io/badge/Go-1.23+-00ADD8?style=flat-square&logo=go&logoColor=white)](https://go.dev/)
+[![Go](https://img.shields.io/badge/Go-1.26+-00ADD8?style=flat-square&logo=go&logoColor=white)](https://go.dev/)
 [![MCP](https://img.shields.io/badge/Protocol-MCP-6C5CE7?style=flat-square)](https://modelcontextprotocol.io)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-2D3436?style=flat-square)](#installation)
 [![RAM](https://img.shields.io/badge/RAM-~30%20MB-00B894?style=flat-square)](#why-this-instead-of-browser-bots)
@@ -73,7 +73,7 @@ flowchart LR
 ## Key Features
 
 - **Native & Ultra-Lightweight** — Single compiled binary speaking WhatsApp Multi-Device directly. Uses ~30 MB RAM and stays silent on stdout so MCP JSON-RPC never breaks.
-- **Strict Permission Guardrails** — Reading group chats is configurable (`allow_all_groups_read`). Private 1-on-1 reads and **every** outgoing message (text, document, voice note) require either pre-approval in `whitelist.json` or live confirmation via a compact Windows popup (**Send**, **Always Allow Permission**, **Denied** for sends; **Allow Once**, **Always Allow Permission**, **Denied** for reads) with a 45-second auto-deny countdown. Ambiguous contact names and broadcast/newsletter targets fail closed. On Linux/macOS, interactive popups are not available yet—unapproved actions fail closed until preconfigured in `whitelist.json`.
+- **Strict Permission Guardrails** — Reading group chats is configurable (`allow_all_groups_read`). Private 1-on-1 reads and unapproved sends require confirmation via a compact Windows popup (**Send** / **Allow Once**, **Always Allow Permission**, **Denied**) with a 45-second auto-deny countdown. File uploads use a separate `always_allow_send_files` permission (plain-text `always_allow_send` never authorizes local file uploads), custom `download_media` destinations outside `downloads/` always prompt once, auto-reply listeners require both send and read approval, contact renames require approval, and ambiguous names / broadcast / newsletter targets fail closed. On Linux/macOS, interactive popups are not available yet—unapproved actions fail closed until preconfigured in `whitelist.json`.
 - **Privacy-Aware Search & Previews** — `search_messages` and `get_unread_messages` exclude unapproved private chats, and `list_recent_chats` automatically redacts their previews.
 - **On-Demand Chat History Sync** — Keep your database small. Pull older message history for **one specific chat** whenever you need it via `sync_chat_history`, without mirroring your entire account.
 - **Unread Tracking & Smart JID Resolution** — Filter by `unread_only`, check live read receipts, and query chats by phone number, contact name, group name, or `@lid` seamlessly.
@@ -88,11 +88,12 @@ flowchart LR
 
 ### 1. Download or Build
 
-- **Prebuilt Binaries (Windows & Linux):** Download `whatsapp-mcp.exe` or `whatsapp-mcp-linux-amd64` from the [Releases](https://github.com/gauravrajpurohit110-star/whatsapp-mcp-server/releases) page.
-- **Build from Source (Windows / Linux):** Requires Go 1.23+ with CGO and a C compiler (`gcc` / MinGW-w64):
+- **Prebuilt Binaries (Windows & Linux):** Download `whatsapp-mcp.exe`, `whatsapp-mcp-linux-amd64`, and `SHA256SUMS.txt` from the [Releases](https://github.com/gauravrajpurohit110-star/whatsapp-mcp-server/releases) page.
+- **Build from Source (Windows / Linux):** Requires Go 1.26+ with CGO and a C compiler (`gcc` / MinGW-w64):
   ```bash
-  CGO_ENABLED=1 go build -ldflags="-s -w" -o whatsapp-mcp.exe main.go
-  go test -v ./...
+  CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o whatsapp-mcp.exe main.go
+  go vet ./...
+  go test -race -v ./...
   ```
 
 ### 2. Configure Your Whitelist
@@ -170,33 +171,33 @@ On first run, a random Bearer token (`wmcp_...`) is generated and saved to `.mcp
 | `read_chat_messages` | Messages by phone, name, group name, or JID (`unread_only`) | Popup for unapproved 1-on-1 |
 | `search_messages` | Keyword search across stored messages | Filtered by whitelist |
 | `sync_chat_history` | On-demand older message sync for one specific chat | Popup for unapproved 1-on-1 |
-| `download_media` | Decrypt & save an attachment locally by `message_id` | Popup for unapproved 1-on-1 |
+| `download_media` | Decrypt & save an attachment locally by `message_id` | Popup for unapproved 1-on-1 + one-time prompt for custom `save_dir` |
 
 ### Sending, Polls & Scheduling
 | Tool | Purpose | Guardrail |
 | :--- | :--- | :--- |
-| `send_whatsapp_message` | Send a text message to a contact or group | Always gated |
-| `send_whatsapp_document` | Upload and send a local file/document | Always gated |
-| `send_whatsapp_voice_message` | Optional TTS voice note (`PHONON_EXE` + `FFMPEG_EXE`) | Always gated |
-| `send_whatsapp_poll` | Send a native poll (2–12 options, single or multi-choice) | Always gated |
-| `schedule_whatsapp_message` | Persist a future message (`send_at` or `delay_seconds`) | Always gated |
-| `list_scheduled_messages` | List scheduled messages (`pending`/`sent`/`cancelled`/`failed`/`all`) | Open |
+| `send_whatsapp_message` | Send a text message to a contact or group | `always_allow_send` or popup |
+| `send_whatsapp_document` | Upload and send a local file/document (symlink-resolved, sensitive paths blocked) | Separate `always_allow_send_files` or popup |
+| `send_whatsapp_voice_message` | Optional TTS voice note (`PHONON_EXE` + `FFMPEG_EXE`) | `always_allow_send` or popup |
+| `send_whatsapp_poll` | Send a native poll (2–12 options, single or multi-choice) | `always_allow_send` or popup |
+| `schedule_whatsapp_message` | Persist a future message (`send_at` or `delay_seconds`) with atomic claim & retry | `always_allow_send` or popup |
+| `list_scheduled_messages` | List scheduled messages (`pending`/`sending`/`sent`/`cancelled`/`expired`/`failed`/`all`) | Open |
 | `cancel_scheduled_message` | Cancel a pending scheduled message by ID | Open |
 
 ### Active Chat Listeners & Auto-Reply
 | Tool | Purpose | Guardrail |
 | :--- | :--- | :--- |
-| `start_chat_listener` | Monitor a chat and optionally auto-reply until timeout, max replies, or manual user reply | Send popup (auto-reply) / Read popup (listen-only) |
-| `list_chat_listeners` | View active/recent listeners, reply counts, and captured events | Open |
+| `start_chat_listener` | Monitor a chat and optionally auto-reply until timeout, max replies, or manual user reply | Send + read approval (auto-reply) / read approval (listen-only) |
+| `list_chat_listeners` | View active/recent listeners, reply counts, and captured events | Unapproved events redacted |
 | `stop_chat_listener` | Stop an active listener by ID, JID, phone, or name | Open |
 
 ### Groups & Permissions
 | Tool | Purpose | Guardrail |
 | :--- | :--- | :--- |
 | `list_whatsapp_groups` | List joined groups with JIDs, names, and topics | Open |
-| `get_group_participants` | List members and admins of a group | Open |
+| `get_group_participants` | List members and admins of a group | Respects `allow_all_groups_read` |
 | `list_whitelist` | View current contact permissions | Open |
-| `update_whitelist_contact` | Add or update contact/group permissions in `whitelist.json` | Approval required to grant |
+| `update_whitelist_contact` | Add/update/revoke contact permissions in `whitelist.json` (revokes across aliases) | Approval required to grant or rename |
 
 ---
 
@@ -207,15 +208,21 @@ On first run, a random Bearer token (`wmcp_...`) is generated and saved to `.mcp
 
 | Flag / Env Var | Default | Description |
 | :--- | :--- | :--- |
-| `--db` | `./neonize_session.sqlite3` | Path to SQLite session & message database |
-| `--whitelist` | `./whitelist.json` | Path to whitelist permissions file |
-| `--pair-qr` | `false` | Start in one-time QR pairing mode |
+| `--db` | `<exe-dir>/neonize_session.sqlite3` | Path to SQLite session & message database |
+| `--whitelist` | `<exe-dir>/whitelist.json` | Path to whitelist permissions file |
+| `--pair-qr` | `false` | Start in one-time QR pairing mode (`whatsapp_qr.png` removed on success) |
+| `--version` | `false` | Print version and exit |
 | `--http` | *(disabled)* | Run HTTP/SSE & Streamable HTTP on address (e.g. `127.0.0.1:8080`) |
-| `--token` / `WHATSAPP_MCP_TOKEN` | `.mcp_token` | Bearer token for HTTP mode |
+| `--token` / `WHATSAPP_MCP_TOKEN` | `<exe-dir>/.mcp_token` | Bearer token for HTTP mode (never logged in plaintext to stderr) |
 | `--list-groups` | `false` | Print joined groups as JSON and exit |
 | `--get-group` | `""` | Print participants for a group name/JID and exit |
-| `PHONON_EXE` | `PATH` lookup | Optional path to Gradium Phonon `ptts.exe` |
-| `FFMPEG_EXE` | `PATH` lookup | Optional path to `ffmpeg.exe` for Opus encoding |
+| `WHATSAPP_DEFAULT_COUNTRY_CODE` | `""` (disabled) | Optional prefix for 10-digit local phone numbers (e.g. `91` or `1`) |
+| `WHATSAPP_MCP_HEADLESS` | `false` | Set `1`/`true` to deny all unapproved actions without launching popups |
+| `WHATSAPP_MCP_TRUST_PROXY` | `false` | Set `1`/`true` only behind a trusted loopback proxy setting `X-Forwarded-For` |
+| `WHATSAPP_INCLUDE_NEWSLETTERS` | `false` | Set `1`/`true` to store `@newsletter` channel messages |
+| `WHATSAPP_ALLOW_SENSITIVE_SEND` | `false` | Bypass sensitive-file blocklist for `send_whatsapp_document` (not recommended) |
+| `PHONON_EXE` | `PATH` lookup | Optional path to Gradium Phonon `ptts` / `ptts.exe` |
+| `FFMPEG_EXE` | `PATH` lookup | Optional path to `ffmpeg` / `ffmpeg.exe` for Opus encoding |
 | `PHONON_VOICE_PATH` | built-in voice | Optional `.safetensors` voice model path |
 
 </details>
@@ -241,7 +248,7 @@ On first run, a random Bearer token (`wmcp_...`) is generated and saved to `.mcp
 
 ## Tech Stack
 
-- **Language:** Go 1.23+
+- **Language:** Go 1.26+
 - **WhatsApp Protocol:** [`go.mau.fi/whatsmeow`](https://github.com/tulir/whatsmeow)
 - **MCP SDK:** [`github.com/mark3labs/mcp-go`](https://github.com/mark3labs/mcp-go)
 - **Storage:** SQLite via [`github.com/mattn/go-sqlite3`](https://github.com/mattn/go-sqlite3) (WAL mode)
