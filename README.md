@@ -46,12 +46,37 @@ Connecting an AI assistant to WhatsApp usually forces an uncomfortable trade-off
 
 | | WhatsApp MCP Server (Go) | Browser Bots (Puppeteer / Selenium) |
 | :--- | :--- | :--- |
-| **Memory Usage** | **~30 MB RAM** | 500 MB – 1 GB+ RAM |
-| **Idle CPU** | **Near 0%** | Continuous background tabs |
+| **Memory Usage** | **30.5 MB idle RSS** (34 MB peak) | 500 MB – 1 GB+ RAM |
+| **Idle CPU** | **0.00%** (measured over 10s idle) | Continuous background tabs |
 | **Dependencies** | Single binary (no browser) | Chromium + Node/Python drivers |
 | **Privacy** | 100% local SQLite DB | Often tied to cloud relays |
 | **Safety** | Per-contact whitelist + approval popup | Usually all-or-nothing |
 | **Transports** | Stdio + authenticated HTTP/SSE | Custom wrappers |
+
+## Benchmarks
+
+Measured on **`v1.6.1`** (Windows 11, AMD Ryzen 5 7520U, 13.8 GB RAM) against a live SQLite database (**4,262 messages · 2,908 contacts · 10.76 MB**):
+
+| Metric | Value | Notes |
+| :--- | :---: | :--- |
+| **Idle Working Set (RSS)** | **30.5 MB** | Private memory: 56.5 MB |
+| **Active Working Set (RSS)** | **33.8 MB** | Peak RSS: **34.0 MB** after 140+ calls + send |
+| **Idle CPU (10s window)** | **0.00%** | 0.125s CPU before & after 10s sleep |
+| **Cold start → MCP ready** | **1.66 s** | `initialize` + `tools/list` (21 tools: **1.21 ms**) |
+| **Cold start → WA connected** | **2.71 s** | Full Multi-Device WebSocket handshake |
+
+### Tool Round-Trip Latency (stdio JSON-RPC)
+
+| Tool | Runs | Min | Median (p50) | p95 | Max |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `list_whitelist` | 20 | 0.23 ms | **0.27 ms** | 0.67 ms | 1.21 ms |
+| `list_chat_listeners` | 20 | 0.17 ms | **0.31 ms** | 0.39 ms | 0.44 ms |
+| `list_scheduled_messages` | 20 | 0.24 ms | **0.32 ms** | 0.52 ms | 0.64 ms |
+| `read_chat_messages` (`limit=20`) | 20 | 3.08 ms | **3.82 ms** | 5.46 ms | 6.31 ms |
+| `get_whatsapp_status` | 20 | 6.94 ms | **7.70 ms** | 10.21 ms | 10.93 ms |
+| `search_messages` (`limit=10`) | 20 | 9.08 ms | **10.66 ms** | 14.47 ms | 14.53 ms |
+| `list_recent_chats` (`limit=15`) | 20 | 13.98 ms | **15.64 ms** | 17.90 ms | 18.76 ms |
+| `send_whatsapp_message` (live E2E) | 1 | — | **644.0 ms** | — | — |
 
 ---
 
