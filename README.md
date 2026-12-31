@@ -88,7 +88,13 @@ flowchart LR
 
 ### 1. Download or Build
 
-- **Prebuilt Binaries (Windows & Linux):** Download `whatsapp-mcp.exe`, `whatsapp-mcp-linux-amd64`, and `SHA256SUMS.txt` from the [Releases](https://github.com/gauravrajpurohit110-star/whatsapp-mcp-server/releases) page.
+- **Prebuilt Binaries (Windows & Linux):** Download `whatsapp-mcp.exe`, `whatsapp-mcp-linux-amd64`, and `SHA256SUMS.txt` from the [Releases](https://github.com/gauravrajpurohit110-star/whatsapp-mcp-server/releases) page, then verify checksums:
+  ```bash
+  # Linux
+  sha256sum -c SHA256SUMS.txt
+  # Windows PowerShell
+  Get-FileHash .\whatsapp-mcp.exe -Algorithm SHA256
+  ```
 - **Build from Source (Windows / Linux):** Requires Go 1.26+ with CGO and a C compiler (`gcc` / MinGW-w64):
   ```bash
   CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o whatsapp-mcp.exe main.go
@@ -171,7 +177,7 @@ On first run, a random Bearer token (`wmcp_...`) is generated and saved to `.mcp
 | `read_chat_messages` | Messages by phone, name, group name, or JID (`unread_only`) | Popup for unapproved 1-on-1 |
 | `search_messages` | Keyword search across stored messages | Filtered by whitelist |
 | `sync_chat_history` | On-demand older message sync for one specific chat | Popup for unapproved 1-on-1 |
-| `download_media` | Decrypt & save an attachment locally by `message_id` | Popup for unapproved 1-on-1 + one-time prompt for custom `save_dir` |
+| `download_media` | Decrypt & save an attachment locally by `message_id` (default `<db-dir>/downloads`) | Popup for unapproved 1-on-1 + one-time prompt for custom `save_dir` |
 
 ### Sending, Polls & Scheduling
 | Tool | Purpose | Guardrail |

@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -732,15 +734,16 @@ func TestSecurity_PollRejectsFractionalSelectableCount(t *testing.T) {
 func TestHTTP_ExtractClientIPAndLimiterPrunesWithoutWipe(t *testing.T) {
 	req, _ := http.NewRequest("GET", "/mcp", nil)
 	req.RemoteAddr = "127.0.0.1:54321"
-	req.Header.Set("X-Forwarded-For", "203.0.113.10, 127.0.0.1")
+	req.Header.Set("X-Forwarded-For", "1.2.3.4, 198.51.100.7, 127.0.0.1")
 
 	ip, isLoop := extractClientIP(req, false)
 	if !isLoop || ip != "127.0.0.1" {
 		t.Fatalf("without trustProxy, must ignore X-Forwarded-For; got ip=%q isLoop=%v", ip, isLoop)
 	}
+	// Rightmost non-loopback proxy-added IP prevents client-side XFF spoofing
 	ip2, isLoop2 := extractClientIP(req, true)
-	if isLoop2 || ip2 != "203.0.113.10" {
-		t.Fatalf("with trustProxy on loopback, expected leftmost XFF IP; got ip=%q isLoop=%v", ip2, isLoop2)
+	if isLoop2 || ip2 != "198.51.100.7" {
+		t.Fatalf("with trustProxy on loopback, expected rightmost non-loopback XFF IP; got ip=%q isLoop=%v", ip2, isLoop2)
 	}
 
 	limiter := &authFailureLimiter{failures: make(map[string][]time.Time)}
@@ -749,14 +752,111 @@ func TestHTTP_ExtractClientIPAndLimiterPrunesWithoutWipe(t *testing.T) {
 		limiter.recordFailure("198.51.100.7")
 	}
 	for i := 0; i < 1005; i++ {
-		limiter.failures[string(rune('A'+(i%26)))+string(rune(48+i))] = []time.Time{old}
+		limiter.failures[fmt.Sprintf("exp_%d", i)] = []time.Time{old}
 	}
-	// Next failure crosses len > 1000 and must prune expired buckets without clearing 198.51.100.7
 	limiter.recordFailure("203.0.113.55")
 	if !limiter.isBlocked("198.51.100.7") {
 		t.Fatal("active attacker IP must remain blocked after expired-bucket pruning")
 	}
 	if len(limiter.failures) > 5 {
 		t.Fatalf("expected expired buckets pruned, remaining=%d", len(limiter.failures))
+	}
+
+	// Hard cap on active buckets prevents spoofed-IP memory exhaustion
+	for i := 0; i < 2100; i++ {
+		limiter.recordFailure(fmt.Sprintf("10.0.%d.%d", i/250, i%250))
+	}
+	if len(limiter.failures) > 2048 {
+		t.Fatalf("expected active failure buckets capped at 2048, got %d", len(limiter.failures))
+	}
+}
+
+func TestHTTP_RunHTTPWithContext_BearerAuthAndHostNormalization(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen free port: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	h := newSecurityHarness(t, &config.WhitelistConfig{AllowAllGroupsRead: true})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- RunHTTPWithContext(ctx, h.mcpSrv, addr, "wmcp_test_secret_token")
+	}()
+
+	// Wait briefly until /health accepts connections
+	baseURL := "http://" + addr
+	var healthResp *http.Response
+	for i := 0; i < 40; i++ {
+		resp, err := http.Get(baseURL + "/health")
+		if err == nil {
+			healthResp = resp
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if healthResp == nil || healthResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected /health 200 OK, got %+v", healthResp)
+	}
+	_ = healthResp.Body.Close()
+
+	// Missing token -> 401
+	reqUnauth, _ := http.NewRequest("POST", baseURL+"/mcp", strings.NewReader(`{}`))
+	reqUnauth.Host = "tunnel.example.com"
+	respUnauth, err := http.DefaultClient.Do(reqUnauth)
+	if err != nil || respUnauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without Bearer token, got resp=%+v err=%v", respUnauth, err)
+	}
+	_ = respUnauth.Body.Close()
+
+	// Valid Bearer token with tunneled Host header -> accepted (not 401/403)
+	reqAuth, _ := http.NewRequest("POST", baseURL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`))
+	reqAuth.Host = "tunnel.example.com"
+	reqAuth.Header.Set("Authorization", "Bearer wmcp_test_secret_token")
+	reqAuth.Header.Set("Content-Type", "application/json")
+	respAuth, err := http.DefaultClient.Do(reqAuth)
+	if err != nil {
+		t.Fatalf("authenticated /mcp request failed: %v", err)
+	}
+	_ = respAuth.Body.Close()
+	if respAuth.StatusCode == http.StatusUnauthorized || respAuth.StatusCode == http.StatusForbidden {
+		t.Fatalf("expected valid Bearer + tunneled Host to pass auth & host check, got status=%d", respAuth.StatusCode)
+	}
+
+	cancel()
+	select {
+	case sErr := <-done:
+		if sErr != nil {
+			t.Fatalf("expected graceful HTTP shutdown, got %v", sErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for HTTP server graceful shutdown")
+	}
+}
+
+func TestSecurity_ListenerNumericBoundsAndVoicePrePopupValidation(t *testing.T) {
+	h := newSecurityHarness(t, &config.WhitelistConfig{AllowAllGroupsRead: true})
+	mockPrompt(t, func(action, name, target, preview string) string {
+		t.Fatal("popup should not fire for invalid voice/listener/schedule params")
+		return "deny"
+	})
+
+	if _, isErr := h.callTool(t, "send_whatsapp_voice_message", map[string]any{
+		"recipient": "15559990001", "text": "hello", "lang": "--bad-flag",
+	}); !isErr {
+		t.Fatal("expected invalid --lang rejected before popup")
+	}
+	if _, isErr := h.callTool(t, "start_chat_listener", map[string]any{
+		"chat_jid": "15559990001", "max_replies": float64(5000),
+	}); !isErr {
+		t.Fatal("expected max_replies > 1000 rejected before popup")
+	}
+	if _, isErr := h.callTool(t, "schedule_whatsapp_message", map[string]any{
+		"recipient": "15559990001", "message": "hi", "delay_seconds": float64(1e20),
+	}); !isErr {
+		t.Fatal("expected overflowing delay_seconds rejected before popup")
 	}
 }

@@ -362,6 +362,30 @@ func TestValidateDownloadDir_DetectsEscapeAndSymlink(t *testing.T) {
 	if _, isCustom, err := m.ValidateDownloadDir(outside, false); err == nil || !isCustom {
 		t.Fatalf("expected outside dir flagged and denied when !allowCustom, custom=%v err=%v", isCustom, err)
 	}
+	if _, _, err := m.ValidateDownloadDir(`\\attacker\share\dir`, true); err == nil || !strings.Contains(err.Error(), "UNC") {
+		t.Fatalf("expected UNC save_dir blocked before EvalSymlinks, got %v", err)
+	}
+	if _, _, err := m.ValidateDownloadDir(`C:\tmp\foo:stream`, true); err == nil || !strings.Contains(err.Error(), "alternate data stream") {
+		t.Fatalf("expected ADS save_dir blocked, got %v", err)
+	}
+
+	// Real symlink escape test (runs strictly on Linux CI; may skip on unprivileged Windows)
+	if err := os.MkdirAll(defDir, 0700); err != nil {
+		t.Fatalf("mkdir defDir: %v", err)
+	}
+	if err := os.MkdirAll(outside, 0700); err != nil {
+		t.Fatalf("mkdir outside: %v", err)
+	}
+	escapeLink := filepath.Join(defDir, "escape_link")
+	if err := os.Symlink(outside, escapeLink); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink creation unavailable without elevation: %v", err)
+		}
+		t.Fatalf("os.Symlink: %v", err)
+	}
+	if _, isCustom, err := m.ValidateDownloadDir(filepath.Join(escapeLink, "leaf"), false); err == nil || !isCustom {
+		t.Fatalf("CRITICAL: symlink escape inside downloads bypassed ValidateDownloadDir! custom=%v err=%v", isCustom, err)
+	}
 }
 
 func TestValidateVoiceArgs_BlocksFlagsAndBadNumbers(t *testing.T) {
@@ -377,6 +401,15 @@ func TestValidateVoiceArgs_BlocksFlagsAndBadNumbers(t *testing.T) {
 	_, safeText, err := ValidateVoiceArgs("Zoey", "--output foo", 0)
 	if err != nil || strings.HasPrefix(safeText, "-") {
 		t.Fatalf("expected leading '-' text neutralized, safeText=%q err=%v", safeText, err)
+	}
+	if _, err := ValidateVoiceLang("--config=/etc/passwd"); err == nil {
+		t.Fatal("expected invalid lang flag rejected")
+	}
+	if got, err := ValidateVoiceLang("en-US"); err != nil || got != "en-us" {
+		t.Fatalf("expected en-US normalized to en-us, got %q err=%v", got, err)
+	}
+	if got := sanitizeFileName("evil\u202Efdp.exe\x00.txt"); strings.Contains(got, "\u202E") || strings.Contains(got, "\x00") {
+		t.Fatalf("expected bidi/control stripped from filename, got %q", got)
 	}
 }
 

@@ -247,8 +247,8 @@ func (w *WhitelistConfig) IsReadAllowedAny(targets ...string) bool {
 	defer w.mu.RUnlock()
 
 	for _, t := range targets {
-		if isGroupJID(t) {
-			return w.AllowAllGroupsRead
+		if isGroupJID(t) && w.AllowAllGroupsRead {
+			return true
 		}
 	}
 	for _, t := range targets {

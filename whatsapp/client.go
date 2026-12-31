@@ -696,10 +696,24 @@ func (m *ClientManager) isSensitiveFilePath(realPath string) bool {
 		strings.Contains(base, ".sqlite") ||
 		strings.HasSuffix(base, ".db") ||
 		strings.HasSuffix(base, ".db-wal") ||
-		strings.HasSuffix(base, ".db-shm") {
+		strings.HasSuffix(base, ".db-shm") ||
+		strings.HasSuffix(base, ".db-journal") {
 		return true
 	}
 	return false
+}
+
+func isUNCPath(p string) bool {
+	return strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, "//")
+}
+
+func hasWindowsADS(p string) bool {
+	// Skip drive prefix like "C:\"
+	rest := p
+	if len(rest) >= 2 && ((rest[0] >= 'A' && rest[0] <= 'Z') || (rest[0] >= 'a' && rest[0] <= 'z')) && rest[1] == ':' {
+		rest = rest[2:]
+	}
+	return strings.Contains(rest, ":")
 }
 
 // CanonicalizeDocumentPath resolves symlinks and validates that filePath is a regular,
@@ -709,9 +723,18 @@ func (m *ClientManager) CanonicalizeDocumentPath(filePath string) (string, error
 	if trimmed == "" {
 		return "", fmt.Errorf("file_path cannot be empty")
 	}
+	if isUNCPath(trimmed) {
+		return "", fmt.Errorf("UNC network paths are blocked for security")
+	}
+	if hasWindowsADS(trimmed) {
+		return "", fmt.Errorf("alternate data stream paths are blocked for security")
+	}
 	abs, err := filepath.Abs(trimmed)
 	if err != nil {
 		return "", fmt.Errorf("invalid file path %s: %w", filePath, err)
+	}
+	if isUNCPath(abs) {
+		return "", fmt.Errorf("UNC network paths are blocked for security")
 	}
 	resolved, err := filepath.EvalSymlinks(abs)
 	if err != nil {
@@ -917,6 +940,40 @@ func parseWavDurationAndWaveform(wavBytes []byte) (uint32, []byte) {
 	return dur, waveform
 }
 
+// ValidateVoiceLang validates BCP-47-like short language codes to prevent CLI flag injection.
+func ValidateVoiceLang(lang string) (string, error) {
+	clean := strings.ToLower(strings.TrimSpace(lang))
+	if clean == "" {
+		return "en", nil
+	}
+	parts := strings.Split(clean, "-")
+	if len(parts) > 2 {
+		return "", fmt.Errorf("invalid lang code %q", lang)
+	}
+	p0 := parts[0]
+	if len(p0) < 2 || len(p0) > 8 {
+		return "", fmt.Errorf("invalid lang code %q", lang)
+	}
+	for i := 0; i < len(p0); i++ {
+		if p0[i] < 'a' || p0[i] > 'z' {
+			return "", fmt.Errorf("invalid lang code %q", lang)
+		}
+	}
+	if len(parts) == 2 {
+		p1 := parts[1]
+		if len(p1) < 2 || len(p1) > 8 {
+			return "", fmt.Errorf("invalid lang code %q", lang)
+		}
+		for i := 0; i < len(p1); i++ {
+			c := p1[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+				return "", fmt.Errorf("invalid lang code %q", lang)
+			}
+		}
+	}
+	return clean, nil
+}
+
 // ValidateVoiceArgs prevents CLI flag injection and invalid numeric inputs for ptts.
 func ValidateVoiceArgs(voice, text string, durationDelta float64) (string, string, error) {
 	if math.IsNaN(durationDelta) || math.IsInf(durationDelta, 0) || durationDelta < -5.0 || durationDelta > 5.0 {
@@ -1018,9 +1075,9 @@ func (m *ClientManager) SendVoiceMessage(recipient string, text string, voice st
 	voice = safeVoice
 	cleanText = safeText
 
-	cleanLang := strings.ToLower(strings.TrimSpace(lang))
-	if cleanLang == "" {
-		cleanLang = "en"
+	cleanLang, err := ValidateVoiceLang(lang)
+	if err != nil {
+		return nil, err
 	}
 	modelID := "hf://gradium/phonon-31m-en"
 	if cleanLang == "hi" {
@@ -1213,6 +1270,12 @@ func (m *ClientManager) ListGroups(ctx context.Context) ([]GroupSummary, error) 
 }
 
 func (m *ClientManager) GetGroupParticipants(ctx context.Context, target string) (*GroupDetail, error) {
+	return m.GetGroupParticipantsChecked(ctx, target, nil)
+}
+
+// GetGroupParticipantsChecked resolves the real @g.us JID unambiguously and invokes allowFn(realJID)
+// (when non-nil) before fetching participant phone numbers and saved contact names.
+func (m *ClientManager) GetGroupParticipantsChecked(ctx context.Context, target string, allowFn func(groupJID string) (bool, string)) (*GroupDetail, error) {
 	if err := m.ensureConnected(); err != nil {
 		return nil, err
 	}
@@ -1252,6 +1315,12 @@ func (m *ClientManager) GetGroupParticipants(ctx context.Context, target string)
 			return nil, fmt.Errorf("ambiguous group name %q matches multiple groups (%s); pass an explicit group JID", target, strings.Join(ids, ", "))
 		}
 		targetJID = matches[0]
+	}
+
+	if allowFn != nil {
+		if ok, reason := allowFn(targetJID.ToNonAD().String()); !ok {
+			return nil, fmt.Errorf("ACCESS_DENIED: %s", reason)
+		}
 	}
 
 	info, err := m.WAClient.GetGroupInfo(ctx, targetJID)
@@ -1508,9 +1577,11 @@ var invalidWinFileChars = strings.NewReplacer(
 )
 
 func sanitizeFileName(name string) string {
-	base := filepath.Base(strings.TrimSpace(name))
+	base := util.SanitizeDisplayText(filepath.Base(strings.TrimSpace(name)))
 	base = invalidWinFileChars.Replace(base)
 	base = strings.TrimRight(base, ". ")
+	base = strings.ReplaceAll(base, "\n", "_")
+	base = strings.ReplaceAll(base, "\t", "_")
 	if base == "" || base == "." || base == ".." {
 		return "file.bin"
 	}
@@ -1570,10 +1641,17 @@ func (m *ClientManager) ValidateDownloadDir(saveDir string, allowCustom bool) (s
 	if err != nil {
 		return "", false, fmt.Errorf("failed resolving default download dir: %w", err)
 	}
-	if strings.TrimSpace(saveDir) == "" {
+	trimmed := strings.TrimSpace(saveDir)
+	if trimmed == "" {
 		return resolvedDefault, false, nil
 	}
-	resolvedTarget, err := resolveThroughExistingParent(saveDir)
+	if isUNCPath(trimmed) {
+		return "", true, fmt.Errorf("UNC network paths are blocked for save_dir")
+	}
+	if hasWindowsADS(trimmed) {
+		return "", true, fmt.Errorf("alternate data stream paths are blocked for save_dir")
+	}
+	resolvedTarget, err := resolveThroughExistingParent(trimmed)
 	if err != nil {
 		return "", false, fmt.Errorf("invalid save_dir %q: %w", saveDir, err)
 	}

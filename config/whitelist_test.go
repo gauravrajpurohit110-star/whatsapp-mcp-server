@@ -246,3 +246,18 @@ func TestUpdateAndSaveRevokesMatchingAliases(t *testing.T) {
 		t.Fatal("revoked contact must no longer be allowed via @lid alias")
 	}
 }
+
+func TestIsReadAllowedAny_PerGroupOverride(t *testing.T) {
+	cfg := &WhitelistConfig{
+		AllowAllGroupsRead: false,
+		Contacts: map[string]ContactPermission{
+			"120363000000000001@g.us": {Name: "AllowedGroup", AlwaysAllowRead: true},
+		},
+	}
+	if !cfg.IsReadAllowedAny("120363000000000001@g.us") {
+		t.Fatal("expected explicit per-group AlwaysAllowRead=true honored when AllowAllGroupsRead=false")
+	}
+	if cfg.IsReadAllowedAny("120363000000000099@g.us") {
+		t.Fatal("expected unlisted group denied when AllowAllGroupsRead=false")
+	}
+}

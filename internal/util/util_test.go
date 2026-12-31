@@ -34,6 +34,9 @@ func TestNormalizePhoneRespectsEnvCountryCode(t *testing.T) {
 	if got := NormalizePhone("9876543210"); got != "919876543210" {
 		t.Fatalf("expected explicit country code 91 applied, got %q", got)
 	}
+	if got := NormalizePhone("6512345678@s.whatsapp.net"); got != "6512345678" {
+		t.Fatalf("explicit 10-digit @s.whatsapp.net JID must not receive default country code, got %q", got)
+	}
 }
 
 func TestIsPhoneLike(t *testing.T) {

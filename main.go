@@ -181,6 +181,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Bearer auth enabled (source: %s)\n", tokenSource)
 		if err := server.RunHTTPWithContext(ctx, mcpServer, *httpAddr, token); err != nil {
 			fmt.Fprintf(os.Stderr, "MCP HTTP server exited with error: %v\n", err)
+			exitCode = 1
 			return
 		}
 		return
@@ -189,5 +190,6 @@ func main() {
 	// Run MCP over standard I/O (Stdio) using the preserved JSON-RPC stdout
 	if err := server.RunStdioWithIO(ctx, mcpServer, os.Stdin, mcpOut); err != nil && ctx.Err() == nil {
 		fmt.Fprintf(os.Stderr, "MCP server exited with error: %v\n", err)
+		exitCode = 1
 	}
 }

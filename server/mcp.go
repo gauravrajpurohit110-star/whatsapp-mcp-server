@@ -24,7 +24,7 @@ import (
 	"whatsapp-mcp/whatsapp"
 )
 
-var AppVersion = "1.6.0"
+var AppVersion = "1.6.1"
 
 type MCPOptions struct {
 	ClientMgr     *whatsapp.ClientManager
@@ -310,6 +310,16 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 			durationDelta = dVal
 		}
 
+		safeVoice, safeText, err := whatsapp.ValidateVoiceArgs(voice, text, durationDelta)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		safeLang, err := whatsapp.ValidateVoiceLang(lang)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		voice, text, lang = safeVoice, safeText, safeLang
+
 		preview := fmt.Sprintf("[Voice Message] %s", text)
 		permTarget, err := resolvePermTarget(opts, recipient)
 		if err != nil {
@@ -582,17 +592,13 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 		if !ok || strings.TrimSpace(group) == "" {
 			return mcp.NewToolResultError("missing required parameter: group"), nil
 		}
+		var allowFn func(groupJID string) (bool, string)
 		if !opts.Whitelist.Snapshot().AllowAllGroupsRead {
-			permTarget, err := resolvePermTarget(opts, group)
-			if err != nil {
-				return mcp.NewToolResultError(err.Error()), nil
-			}
-			allowed, reason := checkActionPermission(opts, "read_chat", permTarget, "", opts.WhitelistPath)
-			if !allowed {
-				return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", reason)), nil
+			allowFn = func(realGroupJID string) (bool, string) {
+				return checkActionPermission(opts, "read_chat", realGroupJID, "", opts.WhitelistPath)
 			}
 		}
-		detail, err := opts.ClientMgr.GetGroupParticipants(ctx, group)
+		detail, err := opts.ClientMgr.GetGroupParticipantsChecked(ctx, group, allowFn)
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Failed getting group details: %v", err)), nil
 		}
@@ -784,11 +790,12 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 		triggerContains = strings.TrimSpace(triggerContains)
 
 		maxReplies := 0
-		if m, ok := args["max_replies"].(float64); ok {
-			if m < 0 {
-				return mcp.NewToolResultError("max_replies cannot be negative"), nil
+		if m, exists := args["max_replies"]; exists {
+			mf, ok := m.(float64)
+			if !ok || math.IsNaN(mf) || math.IsInf(mf, 0) || mf < 0 || mf > 1000 || mf != math.Trunc(mf) {
+				return mcp.NewToolResultError("max_replies must be an integer between 0 and 1000"), nil
 			}
-			maxReplies = int(m)
+			maxReplies = int(mf)
 		}
 
 		stopOnUserReply := true
@@ -803,8 +810,8 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 		cooldownSeconds := 5
 		if cVal, exists := args["cooldown_seconds"]; exists {
 			cf, ok := cVal.(float64)
-			if !ok || cf < 0 {
-				return mcp.NewToolResultError("cooldown_seconds must be a non-negative number"), nil
+			if !ok || math.IsNaN(cf) || math.IsInf(cf, 0) || cf < 0 || cf > 86400 {
+				return mcp.NewToolResultError("cooldown_seconds must be a finite number between 0 and 86400"), nil
 			}
 			cooldownSeconds = int(cf)
 		}
@@ -825,16 +832,16 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 			}
 			preview := fmt.Sprintf("[Auto-Reply Listener | %ds | trigger: %s | max_replies=%d | stop_on_user_reply=%v]\nReply: %s",
 				durationSeconds, triggerDesc, maxReplies, stopOnUserReply, replyText)
-			allowed, reason := checkActionPermission(opts, "send_message", permTarget, preview, opts.WhitelistPath)
-			if !allowed {
-				return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", reason)), nil
-			}
-			// Auto-reply listeners observe incoming messages; enforce read_chat separately so send-only approval never bypasses read guardrails.
+			// Check read_chat FIRST so denying read never persists AlwaysAllowSend prematurely
 			rAllowed, rReason := checkActionPermission(opts, "read_chat", permTarget, "", opts.WhitelistPath)
 			if !rAllowed {
 				return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", rReason)), nil
 			}
 			readApproved = true
+			allowed, reason := checkActionPermission(opts, "send_message", permTarget, preview, opts.WhitelistPath)
+			if !allowed {
+				return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", reason)), nil
+			}
 		} else {
 			allowed, reason := checkActionPermission(opts, "read_chat", permTarget, "", opts.WhitelistPath)
 			if !allowed {
@@ -937,8 +944,8 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 		hasDelay := false
 		if dVal, exists := args["delay_seconds"]; exists {
 			df, ok := dVal.(float64)
-			if !ok {
-				return mcp.NewToolResultError("delay_seconds must be a number"), nil
+			if !ok || math.IsNaN(df) || math.IsInf(df, 0) || df < 0 || df > 365*86400 {
+				return mcp.NewToolResultError("delay_seconds must be a finite number between 0 and 31536000"), nil
 			}
 			if df > 0 {
 				delaySeconds = df
@@ -985,8 +992,8 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 
 	// 19. Tool: list_scheduled_messages
 	listSchedTool := mcp.NewTool("list_scheduled_messages",
-		mcp.WithDescription("List scheduled WhatsApp messages filtered by status ('pending', 'sent', 'cancelled', 'failed', or 'all')."),
-		mcp.WithString("status", mcp.Description("Status filter: pending (default), sent, cancelled, failed, or all")),
+		mcp.WithDescription("List scheduled WhatsApp messages filtered by status ('pending', 'sending', 'sent', 'cancelled', 'expired', 'failed', or 'all')."),
+		mcp.WithString("status", mcp.Description("Status filter: pending (default), sending, sent, cancelled, expired, failed, or all")),
 		mcp.WithNumber("limit", mcp.Description("Maximum number of scheduled messages to return (default: 25, max: 100)")),
 	)
 	s.AddTool(listSchedTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -1135,8 +1142,8 @@ func (l *authFailureLimiter) recordFailure(ip string) {
 	defer l.mu.Unlock()
 	now := time.Now()
 	cutoff := now.Add(-1 * time.Minute)
-	if len(l.failures) > 1000 {
-		// Prune expired buckets instead of wiping active rate-limit records
+	if len(l.failures) >= 1000 {
+		// Prune expired buckets first
 		for k, entries := range l.failures {
 			var kept []time.Time
 			for _, t := range entries {
@@ -1148,6 +1155,23 @@ func (l *authFailureLimiter) recordFailure(ip string) {
 				delete(l.failures, k)
 			} else {
 				l.failures[k] = kept
+			}
+		}
+		// Hard cap active buckets against spoofed-IP memory growth
+		if len(l.failures) >= 2048 {
+			if _, exists := l.failures[ip]; !exists {
+				var oldestKey string
+				var oldestTime time.Time
+				for k, entries := range l.failures {
+					last := entries[len(entries)-1]
+					if oldestKey == "" || last.Before(oldestTime) {
+						oldestKey = k
+						oldestTime = last
+					}
+				}
+				if oldestKey != "" {
+					delete(l.failures, oldestKey)
+				}
 			}
 		}
 	}
@@ -1170,9 +1194,13 @@ func extractClientIP(r *http.Request, trustProxy bool) (string, bool) {
 	isLoopbackRemote := isLoopbackIPStr(remoteIP)
 	if trustProxy && isLoopbackRemote {
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			// Use rightmost hop appended by the trusted local reverse proxy (cannot be spoofed by client)
 			parts := strings.Split(xff, ",")
-			if candidate := strings.TrimSpace(parts[0]); candidate != "" {
-				return candidate, false
+			for i := len(parts) - 1; i >= 0; i-- {
+				candidate := strings.TrimSpace(parts[i])
+				if parsed := net.ParseIP(candidate); parsed != nil && !parsed.IsLoopback() {
+					return parsed.String(), false
+				}
 			}
 		}
 	}

@@ -57,14 +57,16 @@ func isAllASCIIDigits(s string) bool {
 }
 
 // NormalizePhone strips AD suffixes, domain suffixes, and non-digits.
-// For 10-digit local numbers, it prepends WHATSAPP_DEFAULT_COUNTRY_CODE only when explicitly set.
+// For 10-digit local numbers without an explicit @s.whatsapp.net domain, it prepends
+// WHATSAPP_DEFAULT_COUNTRY_CODE only when explicitly set.
 func NormalizePhone(phone string) string {
 	stripped := StripADDevice(phone)
+	hasExplicitDomain := strings.Contains(strings.ToLower(stripped), "@s.whatsapp.net")
 	if at := strings.IndexByte(stripped, '@'); at != -1 {
 		stripped = stripped[:at]
 	}
 	clean := NonDigitsRegex.ReplaceAllString(stripped, "")
-	if len(clean) == 10 {
+	if len(clean) == 10 && !hasExplicitDomain {
 		if envCC, ok := os.LookupEnv("WHATSAPP_DEFAULT_COUNTRY_CODE"); ok {
 			cc := NonDigitsRegex.ReplaceAllString(envCC, "")
 			if cc != "" {
