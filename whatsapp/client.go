@@ -1029,13 +1029,6 @@ func (m *ClientManager) SendVoiceMessage(recipient string, text string, voice st
 		modelID = "hf://gradium/phonon-40m-multilingual"
 	}
 
-	cleanText := strings.TrimSpace(text)
-	cleanText = strings.ReplaceAll(cleanText, "\u2011", "-")
-	cleanText = strings.ReplaceAll(cleanText, "\u2013", ", ")
-	cleanText = strings.ReplaceAll(cleanText, "\u2014", ", ")
-	cleanText = strings.ReplaceAll(cleanText, "\u2192", " to ")
-	cleanText = strings.ReplaceAll(cleanText, "->", " to ")
-
 	tmpDir, err := os.MkdirTemp("", "wa_phonon_*")
 	if err != nil {
 		return nil, fmt.Errorf("failed creating temp dir: %w", err)
