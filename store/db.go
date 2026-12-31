@@ -112,6 +112,17 @@ func (s *MessageStore) initTables() error {
 			last_read_ts INTEGER NOT NULL DEFAULT 0,
 			is_group BOOLEAN NOT NULL DEFAULT 0
 		);`,
+		`CREATE TABLE IF NOT EXISTS mcp_scheduled_messages (
+			id TEXT PRIMARY KEY,
+			recipient_jid TEXT NOT NULL,
+			display_name TEXT NOT NULL DEFAULT '',
+			message TEXT NOT NULL,
+			send_at INTEGER NOT NULL,
+			status TEXT NOT NULL DEFAULT 'pending',
+			error TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_mcp_sched_due ON mcp_scheduled_messages (status, send_at ASC);`,
 		`CREATE INDEX IF NOT EXISTS idx_mcp_chat_ts ON mcp_messages (chat_jid, timestamp DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_mcp_ts ON mcp_messages (timestamp DESC);`,
 	}
@@ -786,4 +797,116 @@ func (s *MessageStore) GetTotalUnreadCount() (int, error) {
 	var count int
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM mcp_messages WHERE is_read = 0 AND is_from_me = 0 AND chat_jid != 'status@broadcast' AND chat_jid NOT LIKE '%@newsletter';`).Scan(&count)
 	return count, err
+}
+
+// ScheduledMessage represents a persisted outgoing message scheduled for future delivery.
+type ScheduledMessage struct {
+	ID           string    `json:"id"`
+	RecipientJID string    `json:"recipient_jid"`
+	DisplayName  string    `json:"display_name,omitempty"`
+	Message      string    `json:"message"`
+	SendAt       time.Time `json:"send_at"`
+	Status       string    `json:"status"` // pending, sent, cancelled, failed
+	Error        string    `json:"error,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+func (s *MessageStore) AddScheduledMessage(rec *ScheduledMessage) error {
+	_, err := s.db.Exec(
+		`INSERT INTO mcp_scheduled_messages (id, recipient_jid, display_name, message, send_at, status, error, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.ID,
+		rec.RecipientJID,
+		rec.DisplayName,
+		rec.Message,
+		rec.SendAt.Unix(),
+		rec.Status,
+		rec.Error,
+		rec.CreatedAt.Unix(),
+	)
+	return err
+}
+
+func (s *MessageStore) ListScheduledMessages(statusFilter string, limit int) ([]ScheduledMessage, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 25
+	}
+	sf := strings.ToLower(strings.TrimSpace(statusFilter))
+	var rows *sql.Rows
+	var err error
+	if sf == "" || sf == "all" {
+		rows, err = s.db.Query(
+			`SELECT id, recipient_jid, display_name, message, send_at, status, error, created_at
+			 FROM mcp_scheduled_messages ORDER BY send_at ASC LIMIT ?`,
+			limit,
+		)
+	} else {
+		rows, err = s.db.Query(
+			`SELECT id, recipient_jid, display_name, message, send_at, status, error, created_at
+			 FROM mcp_scheduled_messages WHERE status = ? ORDER BY send_at ASC LIMIT ?`,
+			sf, limit,
+		)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]ScheduledMessage, 0)
+	for rows.Next() {
+		var r ScheduledMessage
+		var sendAt, createdAt int64
+		if err := rows.Scan(&r.ID, &r.RecipientJID, &r.DisplayName, &r.Message, &sendAt, &r.Status, &r.Error, &createdAt); err != nil {
+			return nil, err
+		}
+		r.SendAt = time.Unix(sendAt, 0)
+		r.CreatedAt = time.Unix(createdAt, 0)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *MessageStore) CancelScheduledMessage(id string) (bool, error) {
+	res, err := s.db.Exec(
+		`UPDATE mcp_scheduled_messages SET status = 'cancelled' WHERE id = ? AND status = 'pending'`,
+		strings.TrimSpace(id),
+	)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+func (s *MessageStore) GetDueScheduledMessages(nowUnix int64) ([]ScheduledMessage, error) {
+	rows, err := s.db.Query(
+		`SELECT id, recipient_jid, display_name, message, send_at, status, error, created_at
+		 FROM mcp_scheduled_messages WHERE status = 'pending' AND send_at <= ? ORDER BY send_at ASC LIMIT 20`,
+		nowUnix,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]ScheduledMessage, 0)
+	for rows.Next() {
+		var r ScheduledMessage
+		var sendAt, createdAt int64
+		if err := rows.Scan(&r.ID, &r.RecipientJID, &r.DisplayName, &r.Message, &sendAt, &r.Status, &r.Error, &createdAt); err != nil {
+			return nil, err
+		}
+		r.SendAt = time.Unix(sendAt, 0)
+		r.CreatedAt = time.Unix(createdAt, 0)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *MessageStore) UpdateScheduledMessageStatus(id, status, errMsg string) error {
+	_, err := s.db.Exec(
+		`UPDATE mcp_scheduled_messages SET status = ?, error = ? WHERE id = ?`,
+		status, errMsg, id,
+	)
+	return err
 }

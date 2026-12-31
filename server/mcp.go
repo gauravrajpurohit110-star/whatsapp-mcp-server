@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,10 +20,11 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 
 	"whatsapp-mcp/config"
+	mcpStore "whatsapp-mcp/store"
 	"whatsapp-mcp/whatsapp"
 )
 
-const AppVersion = "1.4.0"
+const AppVersion = "1.5.0"
 
 type MCPOptions struct {
 	ClientMgr     *whatsapp.ClientManager
@@ -31,6 +34,7 @@ type MCPOptions struct {
 	SendTextFunc  func(recipient, message string) (*whatsapp.SendResult, error)
 	SendDocFunc   func(recipient, filePath, caption string) (*whatsapp.SendResult, error)
 	SendVoiceFunc func(recipient, text, voice string, temperature, durationDelta float64, lang string) (*whatsapp.SendResult, error)
+	SendPollFunc  func(recipient, question string, options []string, selectableCount int) (*whatsapp.SendResult, error)
 }
 
 func getArgs(req mcp.CallToolRequest) map[string]interface{} {
@@ -636,7 +640,429 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 		return mcp.NewToolResultText(string(data)), nil
 	})
 
+	// 14. Tool: send_whatsapp_poll
+	pollTool := mcp.NewTool("send_whatsapp_poll",
+		mcp.WithDescription("Create and send a native WhatsApp poll (2-12 distinct options). Enforces strict send guardrail authorization."),
+		mcp.WithString("recipient", mcp.Required(), mcp.Description("Recipient phone number with country code, contact name, or group JID")),
+		mcp.WithString("question", mcp.Required(), mcp.Description("Poll question / title")),
+		mcp.WithArray("options", mcp.Required(), mcp.WithStringItems(), mcp.Description("2 to 12 distinct poll option labels")),
+		mcp.WithNumber("selectable_count", mcp.Description("How many options a user may pick: 1 for single-choice (default), 0 for unlimited multiple-choice, or N")),
+	)
+	s.AddTool(pollTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		args := getArgs(req)
+		recipient, ok := args["recipient"].(string)
+		if !ok || strings.TrimSpace(recipient) == "" {
+			return mcp.NewToolResultError("missing required parameter: recipient"), nil
+		}
+		question, ok := args["question"].(string)
+		if !ok || strings.TrimSpace(question) == "" {
+			return mcp.NewToolResultError("missing required parameter: question"), nil
+		}
+		question = strings.TrimSpace(question)
+
+		cleanOpts, err := parsePollOptions(args["options"])
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+
+		selectableCount := 1
+		if rawSel, exists := args["selectable_count"]; exists {
+			selFloat, ok := rawSel.(float64)
+			if !ok {
+				return mcp.NewToolResultError("selectable_count must be a number"), nil
+			}
+			selectableCount = int(selFloat)
+		}
+		if selectableCount < 0 || selectableCount > len(cleanOpts) {
+			return mcp.NewToolResultError(fmt.Sprintf("selectable_count must be between 0 (multiple) and %d", len(cleanOpts))), nil
+		}
+
+		permTarget, err := resolvePermTarget(opts, recipient)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		if err := validateSendTarget(permTarget); err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", err)), nil
+		}
+
+		mode := fmt.Sprintf("up to %d", selectableCount)
+		if selectableCount == 0 {
+			mode = "multiple choice"
+		} else if selectableCount == 1 {
+			mode = "single choice"
+		}
+		preview := fmt.Sprintf("[Poll (%s)] %s\nOptions: %s", mode, question, strings.Join(cleanOpts, " | "))
+		allowed, reason := checkActionPermission(opts, "send_message", permTarget, preview, opts.WhitelistPath)
+		if !allowed {
+			return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", reason)), nil
+		}
+
+		sendPollFn := opts.SendPollFunc
+		if sendPollFn == nil {
+			sendPollFn = opts.ClientMgr.SendPoll
+		}
+		res, err := sendPollFn(permTarget, question, cleanOpts, selectableCount)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("Failed to send poll: %v", err)), nil
+		}
+
+		data, _ := json.MarshalIndent(res, "", "  ")
+		return mcp.NewToolResultText(string(data)), nil
+	})
+
+	// 15. Tool: start_chat_listener
+	startListenerTool := mcp.NewTool("start_chat_listener",
+		mcp.WithDescription("Actively listen to a specific chat for incoming messages and optionally send auto-replies until the timeout expires, max_replies is reached, or you manually reply in that chat. Enforces guardrail authorization."),
+		mcp.WithString("chat_jid", mcp.Required(), mcp.Description("Phone number, contact name, group name, or JID of the chat to monitor")),
+		mcp.WithNumber("duration_seconds", mcp.Description("Auto turn-off timeout in seconds (default: 300, max: 86400)")),
+		mcp.WithString("reply_text", mcp.Description("Optional auto-reply text. Leave empty for listen-only mode.")),
+		mcp.WithString("trigger_contains", mcp.Description("Optional case-insensitive substring required in incoming message to trigger auto-reply")),
+		mcp.WithNumber("max_replies", mcp.Description("Maximum number of auto-replies before stopping (0 = unlimited until timeout/user reply)")),
+		mcp.WithBoolean("stop_on_user_reply", mcp.Description("If true (default), automatically stop listening as soon as you manually reply in the chat")),
+		mcp.WithNumber("cooldown_seconds", mcp.Description("Minimum seconds between consecutive auto-replies (default: 5)")),
+	)
+	s.AddTool(startListenerTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		args := getArgs(req)
+		chatTarget, ok := args["chat_jid"].(string)
+		if !ok || strings.TrimSpace(chatTarget) == "" {
+			return mcp.NewToolResultError("missing required parameter: chat_jid"), nil
+		}
+
+		durationSeconds := 300
+		if d, ok := args["duration_seconds"].(float64); ok {
+			durationSeconds = int(d)
+		}
+		if durationSeconds <= 0 || durationSeconds > 86400 {
+			return mcp.NewToolResultError("duration_seconds must be between 1 and 86400"), nil
+		}
+
+		replyText, _ := args["reply_text"].(string)
+		replyText = strings.TrimSpace(replyText)
+		triggerContains, _ := args["trigger_contains"].(string)
+		triggerContains = strings.TrimSpace(triggerContains)
+
+		maxReplies := 0
+		if m, ok := args["max_replies"].(float64); ok {
+			if m < 0 {
+				return mcp.NewToolResultError("max_replies cannot be negative"), nil
+			}
+			maxReplies = int(m)
+		}
+
+		stopOnUserReply := true
+		if sVal, exists := args["stop_on_user_reply"]; exists {
+			b, ok := sVal.(bool)
+			if !ok {
+				return mcp.NewToolResultError("stop_on_user_reply must be a boolean"), nil
+			}
+			stopOnUserReply = b
+		}
+
+		cooldownSeconds := 5
+		if cVal, exists := args["cooldown_seconds"]; exists {
+			cf, ok := cVal.(float64)
+			if !ok || cf < 0 {
+				return mcp.NewToolResultError("cooldown_seconds must be a non-negative number"), nil
+			}
+			cooldownSeconds = int(cf)
+		}
+
+		permTarget, err := resolvePermTarget(opts, chatTarget)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+
+		if replyText != "" {
+			if err := validateSendTarget(permTarget); err != nil {
+				return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", err)), nil
+			}
+			triggerDesc := "any message"
+			if triggerContains != "" {
+				triggerDesc = fmt.Sprintf("contains %q", triggerContains)
+			}
+			preview := fmt.Sprintf("[Auto-Reply Listener | %ds | trigger: %s | max_replies=%d | stop_on_user_reply=%v]\nReply: %s",
+				durationSeconds, triggerDesc, maxReplies, stopOnUserReply, replyText)
+			allowed, reason := checkActionPermission(opts, "send_message", permTarget, preview, opts.WhitelistPath)
+			if !allowed {
+				return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", reason)), nil
+			}
+		} else {
+			allowed, reason := checkActionPermission(opts, "read_chat", permTarget, "", opts.WhitelistPath)
+			if !allowed {
+				return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", reason)), nil
+			}
+		}
+
+		snap, err := opts.ClientMgr.StartListener(whatsapp.ListenerConfig{
+			ChatJID:         permTarget,
+			ReplyText:       replyText,
+			TriggerContains: triggerContains,
+			DurationSeconds: durationSeconds,
+			MaxReplies:      maxReplies,
+			StopOnUserReply: stopOnUserReply,
+			CooldownSeconds: cooldownSeconds,
+			SendFn:          opts.SendTextFunc,
+		})
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("Failed to start listener: %v", err)), nil
+		}
+
+		data, _ := json.MarshalIndent(snap, "", "  ")
+		return mcp.NewToolResultText(string(data)), nil
+	})
+
+	// 16. Tool: list_chat_listeners
+	listListenersTool := mcp.NewTool("list_chat_listeners",
+		mcp.WithDescription("List active and recent chat listeners along with their status, reply counts, expiration times, and captured incoming events."),
+	)
+	s.AddTool(listListenersTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		listeners := opts.ClientMgr.ListListeners()
+		resp := map[string]interface{}{
+			"count":     len(listeners),
+			"listeners": listeners,
+		}
+		data, _ := json.MarshalIndent(resp, "", "  ")
+		return mcp.NewToolResultText(string(data)), nil
+	})
+
+	// 17. Tool: stop_chat_listener
+	stopListenerTool := mcp.NewTool("stop_chat_listener",
+		mcp.WithDescription("Stop an active chat listener by listener ID (lst_...), chat JID, phone number, or display name."),
+		mcp.WithString("id_or_chat", mcp.Required(), mcp.Description("Listener ID (e.g. lst_a1b2c3d4), chat JID, phone number, or display name")),
+	)
+	s.AddTool(stopListenerTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		args := getArgs(req)
+		target, ok := args["id_or_chat"].(string)
+		if !ok || strings.TrimSpace(target) == "" {
+			return mcp.NewToolResultError("missing required parameter: id_or_chat"), nil
+		}
+
+		stopped, err := opts.ClientMgr.StopListener(target)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		if !stopped && !strings.HasPrefix(strings.TrimSpace(target), "lst_") {
+			if resolved, rErr := resolvePermTarget(opts, target); rErr == nil && resolved != target {
+				stopped, _ = opts.ClientMgr.StopListener(resolved)
+			}
+		}
+
+		resp := map[string]interface{}{
+			"stopped": stopped,
+			"target":  target,
+		}
+		data, _ := json.MarshalIndent(resp, "", "  ")
+		return mcp.NewToolResultText(string(data)), nil
+	})
+
+	// 18. Tool: schedule_whatsapp_message
+	scheduleTool := mcp.NewTool("schedule_whatsapp_message",
+		mcp.WithDescription("Schedule a WhatsApp text message for future delivery (persisted in SQLite). Enforces guardrail authorization immediately when scheduling."),
+		mcp.WithString("recipient", mcp.Required(), mcp.Description("Recipient phone number with country code, contact name, or group JID")),
+		mcp.WithString("message", mcp.Required(), mcp.Description("Text content of the scheduled message")),
+		mcp.WithString("send_at", mcp.Description("Future send timestamp: RFC3339 (e.g. 2026-09-26T18:30:00+05:30) or local 'YYYY-MM-DD HH:MM' / 'YYYY-MM-DD HH:MM:SS'")),
+		mcp.WithNumber("delay_seconds", mcp.Description("Alternative to send_at: seconds from now until the message is sent")),
+	)
+	s.AddTool(scheduleTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		args := getArgs(req)
+		recipient, ok := args["recipient"].(string)
+		if !ok || strings.TrimSpace(recipient) == "" {
+			return mcp.NewToolResultError("missing required parameter: recipient"), nil
+		}
+		message, ok := args["message"].(string)
+		if !ok || strings.TrimSpace(message) == "" {
+			return mcp.NewToolResultError("missing required parameter: message"), nil
+		}
+
+		sendAtRaw, _ := args["send_at"].(string)
+		delaySeconds := 0.0
+		hasDelay := false
+		if dVal, exists := args["delay_seconds"]; exists {
+			df, ok := dVal.(float64)
+			if !ok {
+				return mcp.NewToolResultError("delay_seconds must be a number"), nil
+			}
+			if df > 0 {
+				delaySeconds = df
+				hasDelay = true
+			}
+		}
+
+		now := time.Now()
+		sendAt, err := parseScheduleTime(sendAtRaw, delaySeconds, hasDelay, now)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+
+		permTarget, err := resolvePermTarget(opts, recipient)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		if err := validateSendTarget(permTarget); err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", err)), nil
+		}
+
+		preview := fmt.Sprintf("[Scheduled: %s] %s", sendAt.Local().Format("2006-01-02 15:04:05 MST"), message)
+		allowed, reason := checkActionPermission(opts, "send_message", permTarget, preview, opts.WhitelistPath)
+		if !allowed {
+			return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", reason)), nil
+		}
+
+		rec := &mcpStore.ScheduledMessage{
+			ID:           newServerShortID("sch"),
+			RecipientJID: permTarget,
+			DisplayName:  opts.ClientMgr.MsgStore.LookupDisplayName(permTarget),
+			Message:      message,
+			SendAt:       sendAt,
+			Status:       "pending",
+			CreatedAt:    now,
+		}
+		if err := opts.ClientMgr.MsgStore.AddScheduledMessage(rec); err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("Failed saving scheduled message: %v", err)), nil
+		}
+
+		data, _ := json.MarshalIndent(rec, "", "  ")
+		return mcp.NewToolResultText(string(data)), nil
+	})
+
+	// 19. Tool: list_scheduled_messages
+	listSchedTool := mcp.NewTool("list_scheduled_messages",
+		mcp.WithDescription("List scheduled WhatsApp messages filtered by status ('pending', 'sent', 'cancelled', 'failed', or 'all')."),
+		mcp.WithString("status", mcp.Description("Status filter: pending (default), sent, cancelled, failed, or all")),
+		mcp.WithNumber("limit", mcp.Description("Maximum number of scheduled messages to return (default: 25, max: 100)")),
+	)
+	s.AddTool(listSchedTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		args := getArgs(req)
+		statusFilter := "pending"
+		if sf, ok := args["status"].(string); ok && strings.TrimSpace(sf) != "" {
+			statusFilter = strings.TrimSpace(sf)
+		}
+		limit := 25
+		if l, ok := args["limit"].(float64); ok && l > 0 {
+			limit = int(l)
+		}
+
+		items, err := opts.ClientMgr.MsgStore.ListScheduledMessages(statusFilter, limit)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("Database error: %v", err)), nil
+		}
+		resp := map[string]interface{}{
+			"status_filter": statusFilter,
+			"count":         len(items),
+			"scheduled":     items,
+		}
+		data, _ := json.MarshalIndent(resp, "", "  ")
+		return mcp.NewToolResultText(string(data)), nil
+	})
+
+	// 20. Tool: cancel_scheduled_message
+	cancelSchedTool := mcp.NewTool("cancel_scheduled_message",
+		mcp.WithDescription("Cancel a pending scheduled WhatsApp message by its ID (sch_...)."),
+		mcp.WithString("id", mcp.Required(), mcp.Description("Scheduled message ID (e.g. sch_a1b2c3d4)")),
+	)
+	s.AddTool(cancelSchedTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		args := getArgs(req)
+		id, ok := args["id"].(string)
+		if !ok || strings.TrimSpace(id) == "" {
+			return mcp.NewToolResultError("missing required parameter: id"), nil
+		}
+
+		cancelled, err := opts.ClientMgr.MsgStore.CancelScheduledMessage(id)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("Database error: %v", err)), nil
+		}
+		if !cancelled {
+			return mcp.NewToolResultError(fmt.Sprintf("no pending scheduled message found with id %q", id)), nil
+		}
+
+		resp := map[string]interface{}{
+			"success":   true,
+			"cancelled": true,
+			"id":        strings.TrimSpace(id),
+		}
+		data, _ := json.MarshalIndent(resp, "", "  ")
+		return mcp.NewToolResultText(string(data)), nil
+	})
+
 	return s
+}
+
+func newServerShortID(prefix string) string {
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	return fmt.Sprintf("%s_%s", prefix, hex.EncodeToString(b))
+}
+
+func parsePollOptions(raw interface{}) ([]string, error) {
+	var rawStrings []string
+	switch v := raw.(type) {
+	case []string:
+		rawStrings = v
+	case []interface{}:
+		for _, item := range v {
+			str, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("each poll option must be a string")
+			}
+			rawStrings = append(rawStrings, str)
+		}
+	default:
+		return nil, fmt.Errorf("missing or invalid required parameter: options (must be an array of strings)")
+	}
+
+	seen := make(map[string]bool)
+	clean := make([]string, 0, len(rawStrings))
+	for _, s := range rawStrings {
+		opt := strings.TrimSpace(s)
+		if opt == "" {
+			continue
+		}
+		key := strings.ToLower(opt)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		clean = append(clean, opt)
+	}
+	if len(clean) < 2 {
+		return nil, fmt.Errorf("poll requires at least 2 distinct non-empty options")
+	}
+	if len(clean) > 12 {
+		return nil, fmt.Errorf("whatsapp polls support at most 12 options (got %d)", len(clean))
+	}
+	return clean, nil
+}
+
+func parseScheduleTime(sendAtRaw string, delaySeconds float64, hasDelay bool, now time.Time) (time.Time, error) {
+	trimmed := strings.TrimSpace(sendAtRaw)
+	if trimmed != "" && hasDelay {
+		return time.Time{}, fmt.Errorf("specify either send_at or delay_seconds, not both")
+	}
+	var target time.Time
+	switch {
+	case hasDelay:
+		target = now.Add(time.Duration(delaySeconds * float64(time.Second)))
+	case trimmed != "":
+		if t, err := time.Parse(time.RFC3339, trimmed); err == nil {
+			target = t
+		} else if t, err := time.ParseInLocation("2006-01-02 15:04:05", trimmed, time.Local); err == nil {
+			target = t
+		} else if t, err := time.ParseInLocation("2006-01-02 15:04", trimmed, time.Local); err == nil {
+			target = t
+		} else {
+			return time.Time{}, fmt.Errorf("invalid send_at format %q; use RFC3339 or 'YYYY-MM-DD HH:MM[:SS]'", trimmed)
+		}
+	default:
+		return time.Time{}, fmt.Errorf("either send_at or delay_seconds (> 0) is required")
+	}
+
+	if target.Before(now.Add(1 * time.Second)) {
+		return time.Time{}, fmt.Errorf("scheduled time %s must be at least 1 second in the future", target.Local().Format(time.RFC3339))
+	}
+	if target.After(now.Add(365 * 24 * time.Hour)) {
+		return time.Time{}, fmt.Errorf("scheduled time cannot be more than 365 days in the future")
+	}
+	return target, nil
 }
 
 func ptrBoolStr(b *bool) string {

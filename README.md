@@ -80,6 +80,7 @@ flowchart LR
 - **On-Demand Media Downloads** — Stores encrypted media pointers and decrypts images, PDFs, videos, audio, and stickers locally only when requested (`download_media`).
 - **Two Secure Transport Modes** — Run locally over **Stdio** for desktop AI apps, or launch **HTTP/SSE & Streamable HTTP** (`--http 127.0.0.1:8080`) protected by constant-time Bearer token auth.
 - **Files & Optional Voice Notes** — Send text messages, upload documents (`send_whatsapp_document`), and optionally synthesize expressive TTS voice notes (`send_whatsapp_voice_message` with Gradium Phonon + `ffmpeg`).
+- **Polls, Auto-Reply Listeners & Scheduled Messages** — Create native WhatsApp polls (`send_whatsapp_poll`), actively listen to a chat with optional auto-replies that stop on timeout, reply cap, or your own manual reply (`start_chat_listener`), and schedule persistent future messages stored in SQLite (`schedule_whatsapp_message`). All send-capable actions enforce the same approval guardrails.
 
 ---
 
@@ -171,12 +172,23 @@ On first run, a random Bearer token (`wmcp_...`) is generated and saved to `.mcp
 | `sync_chat_history` | On-demand older message sync for one specific chat | Popup for unapproved 1-on-1 |
 | `download_media` | Decrypt & save an attachment locally by `message_id` | Popup for unapproved 1-on-1 |
 
-### Sending
+### Sending, Polls & Scheduling
 | Tool | Purpose | Guardrail |
 | :--- | :--- | :--- |
 | `send_whatsapp_message` | Send a text message to a contact or group | Always gated |
 | `send_whatsapp_document` | Upload and send a local file/document | Always gated |
 | `send_whatsapp_voice_message` | Optional TTS voice note (`PHONON_EXE` + `FFMPEG_EXE`) | Always gated |
+| `send_whatsapp_poll` | Send a native poll (2–12 options, single or multi-choice) | Always gated |
+| `schedule_whatsapp_message` | Persist a future message (`send_at` or `delay_seconds`) | Always gated |
+| `list_scheduled_messages` | List scheduled messages (`pending`/`sent`/`cancelled`/`failed`/`all`) | Open |
+| `cancel_scheduled_message` | Cancel a pending scheduled message by ID | Open |
+
+### Active Chat Listeners & Auto-Reply
+| Tool | Purpose | Guardrail |
+| :--- | :--- | :--- |
+| `start_chat_listener` | Monitor a chat and optionally auto-reply until timeout, max replies, or manual user reply | Send popup (auto-reply) / Read popup (listen-only) |
+| `list_chat_listeners` | View active/recent listeners, reply counts, and captured events | Open |
+| `stop_chat_listener` | Stop an active listener by ID, JID, phone, or name | Open |
 
 ### Groups & Permissions
 | Tool | Purpose | Guardrail |
@@ -184,7 +196,7 @@ On first run, a random Bearer token (`wmcp_...`) is generated and saved to `.mcp
 | `list_whatsapp_groups` | List joined groups with JIDs, names, and topics | Open |
 | `get_group_participants` | List members and admins of a group | Open |
 | `list_whitelist` | View current contact permissions | Open |
-| `update_whitelist_contact` | Add or update contact/group permissions in `whitelist.json` | Open |
+| `update_whitelist_contact` | Add or update contact/group permissions in `whitelist.json` | Approval required to grant |
 
 ---
 

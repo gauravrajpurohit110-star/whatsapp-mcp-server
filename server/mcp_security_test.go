@@ -25,6 +25,7 @@ type testHarness struct {
 	sendCalls  int
 	docCalls   int
 	voiceCalls int
+	pollCalls  int
 	lastTo     string
 }
 
@@ -88,6 +89,11 @@ func newSecurityHarness(t *testing.T, wl *config.WhitelistConfig) *testHarness {
 			h.voiceCalls++
 			h.lastTo = recipient
 			return &whatsapp.SendResult{ID: "TEST_VOICE", Recipient: recipient, Timestamp: time.Now(), Status: "delivered"}, nil
+		},
+		SendPollFunc: func(recipient, question string, options []string, selectableCount int) (*whatsapp.SendResult, error) {
+			h.pollCalls++
+			h.lastTo = recipient
+			return &whatsapp.SendResult{ID: "TEST_POLL", Recipient: recipient, Timestamp: time.Now(), Status: "delivered"}, nil
 		},
 	}
 	h.mcpSrv = CreateServer(h.opts)
@@ -405,5 +411,173 @@ func TestSecurity_UpdateWhitelistRequiresApprovalAndRollsBackOnSaveError(t *test
 	}
 	if _, exists := h.opts.Whitelist.Contacts["15556667777"]; exists {
 		t.Fatalf("expected failed update_whitelist_contact to roll back in-memory state")
+	}
+}
+
+func TestSecurity_PollRequiresApprovalAndValidatesOptions(t *testing.T) {
+	h := newSecurityHarness(t, &config.WhitelistConfig{AllowAllGroupsRead: true})
+	var seenPreview string
+	promptCalls := 0
+	mockPrompt(t, func(action, name, target, preview string) string {
+		promptCalls++
+		seenPreview = preview
+		return "deny"
+	})
+
+	// Invalid poll (<2 distinct options) fails before popup
+	if txt, isErr := h.callTool(t, "send_whatsapp_poll", map[string]any{
+		"recipient": "15559990003",
+		"question":  "Lunch?",
+		"options":   []any{"Pizza", "pizza"},
+	}); !isErr || !strings.Contains(txt, "at least 2") || promptCalls != 0 {
+		t.Fatalf("expected <2 distinct options error before popup, isErr=%v prompts=%d text=%s", isErr, promptCalls, txt)
+	}
+
+	// Broadcast blocked before popup
+	if txt, isErr := h.callTool(t, "send_whatsapp_poll", map[string]any{
+		"recipient": "status@broadcast",
+		"question":  "Lunch?",
+		"options":   []any{"Pizza", "Sushi"},
+	}); !isErr || !strings.Contains(txt, "blocked") || promptCalls != 0 {
+		t.Fatalf("expected broadcast poll blocked before popup, isErr=%v prompts=%d text=%s", isErr, promptCalls, txt)
+	}
+
+	// Unlisted contact triggers popup and denies
+	if txt, isErr := h.callTool(t, "send_whatsapp_poll", map[string]any{
+		"recipient":        "15559990003",
+		"question":         "Dinner tonight?",
+		"options":          []any{"Tacos", "Pasta"},
+		"selectable_count": float64(0),
+	}); !isErr || !strings.Contains(txt, "ACCESS_DENIED") || h.pollCalls != 0 {
+		t.Fatalf("CRITICAL: poll sent without approval! isErr=%v pollCalls=%d text=%s", isErr, h.pollCalls, txt)
+	}
+	if !strings.Contains(seenPreview, "[Poll (multiple choice)]") || !strings.Contains(seenPreview, "Tacos | Pasta") {
+		t.Fatalf("unexpected poll preview: %q", seenPreview)
+	}
+
+	// Approved once sends poll
+	mockPrompt(t, func(action, name, target, preview string) string { return "once" })
+	if txt, isErr := h.callTool(t, "send_whatsapp_poll", map[string]any{
+		"recipient":        "15559990003",
+		"question":         "Dinner tonight?",
+		"options":          []any{"Tacos", "Pasta"},
+		"selectable_count": float64(1),
+	}); isErr || h.pollCalls != 1 {
+		t.Fatalf("expected approved poll send, isErr=%v pollCalls=%d text=%s", isErr, h.pollCalls, txt)
+	}
+}
+
+func TestSecurity_ChatListenerEnforcesSendOrReadGuardrail(t *testing.T) {
+	h := newSecurityHarness(t, &config.WhitelistConfig{AllowAllGroupsRead: true})
+	var lastAction, lastPreview string
+	mockPrompt(t, func(action, name, target, preview string) string {
+		lastAction = action
+		lastPreview = preview
+		return "deny"
+	})
+
+	// Auto-reply listener requires send_message approval
+	if txt, isErr := h.callTool(t, "start_chat_listener", map[string]any{
+		"chat_jid":         "15557770001",
+		"reply_text":       "Auto reply test",
+		"duration_seconds": float64(120),
+		"max_replies":      float64(2),
+	}); !isErr || !strings.Contains(txt, "ACCESS_DENIED") {
+		t.Fatalf("expected auto-reply listener denied, isErr=%v text=%s", isErr, txt)
+	}
+	if lastAction != "send_message" || !strings.Contains(lastPreview, "Auto-Reply Listener") {
+		t.Fatalf("expected send_message auto-reply preview, got action=%q preview=%q", lastAction, lastPreview)
+	}
+
+	// Listen-only mode requires read_chat approval
+	if txt, isErr := h.callTool(t, "start_chat_listener", map[string]any{
+		"chat_jid": "15557770001",
+	}); !isErr || !strings.Contains(txt, "ACCESS_DENIED") {
+		t.Fatalf("expected listen-only listener denied for unlisted 1-on-1, isErr=%v text=%s", isErr, txt)
+	}
+	if lastAction != "read_chat" {
+		t.Fatalf("expected read_chat check for listen-only mode, got %q", lastAction)
+	}
+
+	// Approve auto-reply once, verify list & stop work
+	mockPrompt(t, func(action, name, target, preview string) string { return "once" })
+	txt, isErr := h.callTool(t, "start_chat_listener", map[string]any{
+		"chat_jid":         "15557770001",
+		"reply_text":       "On my way",
+		"duration_seconds": float64(60),
+	})
+	if isErr || !strings.Contains(txt, `"status": "active"`) {
+		t.Fatalf("expected active listener after approval, isErr=%v text=%s", isErr, txt)
+	}
+	listTxt, listErr := h.callTool(t, "list_chat_listeners", map[string]any{})
+	if listErr || !strings.Contains(listTxt, "15557770001") {
+		t.Fatalf("expected listener in list, isErr=%v text=%s", listErr, listTxt)
+	}
+	stopTxt, stopErr := h.callTool(t, "stop_chat_listener", map[string]any{"id_or_chat": "15557770001"})
+	if stopErr || !strings.Contains(stopTxt, `"stopped": true`) {
+		t.Fatalf("expected stop_chat_listener success, isErr=%v text=%s", stopErr, stopTxt)
+	}
+}
+
+func TestSecurity_ScheduleMessageEnforcesGuardrailAndLifecycle(t *testing.T) {
+	h := newSecurityHarness(t, &config.WhitelistConfig{AllowAllGroupsRead: true})
+	var seenPreview string
+	promptCalls := 0
+	mockPrompt(t, func(action, name, target, preview string) string {
+		promptCalls++
+		seenPreview = preview
+		return "deny"
+	})
+
+	// Past timestamp fails before popup
+	if txt, isErr := h.callTool(t, "schedule_whatsapp_message", map[string]any{
+		"recipient": "15558880001",
+		"message":   "old",
+		"send_at":   time.Now().Add(-10 * time.Minute).Format(time.RFC3339),
+	}); !isErr || !strings.Contains(txt, "in the future") || promptCalls != 0 {
+		t.Fatalf("expected past time rejection before popup, isErr=%v prompts=%d text=%s", isErr, promptCalls, txt)
+	}
+
+	// Broadcast target blocked before popup
+	if txt, isErr := h.callTool(t, "schedule_whatsapp_message", map[string]any{
+		"recipient":     "120363000000000001@newsletter",
+		"message":       "spam",
+		"delay_seconds": float64(60),
+	}); !isErr || !strings.Contains(txt, "blocked") || promptCalls != 0 {
+		t.Fatalf("expected newsletter schedule blocked before popup, isErr=%v prompts=%d text=%s", isErr, promptCalls, txt)
+	}
+
+	// Denied send does not persist anything to SQLite
+	if txt, isErr := h.callTool(t, "schedule_whatsapp_message", map[string]any{
+		"recipient":     "15558880001",
+		"message":       "secret later",
+		"delay_seconds": float64(120),
+	}); !isErr || !strings.Contains(txt, "ACCESS_DENIED") {
+		t.Fatalf("expected schedule denial, isErr=%v text=%s", isErr, txt)
+	}
+	if !strings.Contains(seenPreview, "[Scheduled:") {
+		t.Fatalf("expected [Scheduled: ...] preview, got %q", seenPreview)
+	}
+	items, _ := h.opts.ClientMgr.MsgStore.ListScheduledMessages("all", 10)
+	if len(items) != 0 {
+		t.Fatalf("CRITICAL: denied scheduled message was persisted! items=%+v", items)
+	}
+
+	// Approved once persists as pending, shows in list, and can be cancelled
+	mockPrompt(t, func(action, name, target, preview string) string { return "once" })
+	if txt, isErr := h.callTool(t, "schedule_whatsapp_message", map[string]any{
+		"recipient":     "15558880001",
+		"message":       "Reminder ping",
+		"delay_seconds": float64(120),
+	}); isErr || !strings.Contains(txt, `"status": "pending"`) {
+		t.Fatalf("expected pending scheduled message, isErr=%v text=%s", isErr, txt)
+	}
+	items, _ = h.opts.ClientMgr.MsgStore.ListScheduledMessages("pending", 10)
+	if len(items) != 1 {
+		t.Fatalf("expected 1 pending item, got %+v", items)
+	}
+	cancelTxt, cancelErr := h.callTool(t, "cancel_scheduled_message", map[string]any{"id": items[0].ID})
+	if cancelErr || !strings.Contains(cancelTxt, `"cancelled": true`) {
+		t.Fatalf("expected cancellation success, isErr=%v text=%s", cancelErr, cancelTxt)
 	}
 }

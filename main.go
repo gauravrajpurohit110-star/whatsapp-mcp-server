@@ -127,9 +127,12 @@ func main() {
 		WhitelistPath: *whitelistPath,
 	})
 
-	// Graceful shutdown: cancel context so transports drain cleanly and defers execute
+	// Graceful shutdown: cancel context so transports & scheduler drain cleanly and defers execute
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	// Start persisted scheduled-message dispatcher (1s lightweight ticker)
+	clientMgr.StartScheduler(ctx)
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)

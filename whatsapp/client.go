@@ -43,6 +43,7 @@ type ClientManager struct {
 	DBPath        string
 	mu            sync.RWMutex
 	historySyncCh chan string
+	ls            *listenerState
 }
 
 type SendResult struct {
@@ -242,6 +243,7 @@ func (m *ClientManager) handleEvent(rawEvt interface{}) {
 		}
 
 		_ = m.MsgStore.SaveMessageWithMedia(record, extractMediaInfoJSON(evt.Message))
+		m.ProcessListenerMessage(chatJID, evt.Info.ID, senderName, text, evt.Info.IsFromMe, evt.Info.Timestamp)
 
 	case *events.HistorySync:
 		m.handleHistorySync(evt)
@@ -445,10 +447,13 @@ func extractMessageText(raw *waE2E.Message) string {
 		return voPrefix + "[Location]"
 	}
 	if msg.PollCreationMessage != nil && msg.PollCreationMessage.GetName() != "" {
-		return "[Poll] " + msg.PollCreationMessage.GetName()
+		return voPrefix + "[Poll: " + msg.PollCreationMessage.GetName() + "]"
+	}
+	if msg.PollCreationMessageV2 != nil && msg.PollCreationMessageV2.GetName() != "" {
+		return voPrefix + "[Poll: " + msg.PollCreationMessageV2.GetName() + "]"
 	}
 	if msg.PollCreationMessageV3 != nil && msg.PollCreationMessageV3.GetName() != "" {
-		return "[Poll] " + msg.PollCreationMessageV3.GetName()
+		return voPrefix + "[Poll: " + msg.PollCreationMessageV3.GetName() + "]"
 	}
 	if msg.ButtonsMessage != nil && msg.ButtonsMessage.GetContentText() != "" {
 		return msg.ButtonsMessage.GetContentText()
