@@ -55,15 +55,20 @@ func canonicalKey(key string) string {
 	return trimmed
 }
 
-// Snapshot returns a race-free deep copy of the whitelist configuration.
-func (w *WhitelistConfig) Snapshot() WhitelistConfig {
+type WhitelistSnapshot struct {
+	AllowAllGroupsRead bool                         `json:"allow_all_groups_read"`
+	Contacts           map[string]ContactPermission `json:"contacts"`
+}
+
+// Snapshot returns a race-free, lock-free deep copy of the whitelist configuration.
+func (w *WhitelistConfig) Snapshot() WhitelistSnapshot {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 	copied := make(map[string]ContactPermission, len(w.Contacts))
 	for k, v := range w.Contacts {
 		copied[k] = v
 	}
-	return WhitelistConfig{
+	return WhitelistSnapshot{
 		AllowAllGroupsRead: w.AllowAllGroupsRead,
 		Contacts:           copied,
 	}
@@ -71,11 +76,7 @@ func (w *WhitelistConfig) Snapshot() WhitelistConfig {
 
 // MarshalJSON locks the whitelist while copying Contacts so concurrent marshaling is race-free.
 func (w *WhitelistConfig) MarshalJSON() ([]byte, error) {
-	snap := w.Snapshot()
-	return json.Marshal(rawWhitelist{
-		AllowAllGroupsRead: snap.AllowAllGroupsRead,
-		Contacts:           snap.Contacts,
-	})
+	return json.Marshal(w.Snapshot())
 }
 
 func LoadWhitelist(path string) (*WhitelistConfig, error) {
