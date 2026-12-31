@@ -475,7 +475,7 @@ $accent     = [System.Drawing.Color]::FromArgb($rgb[0], $rgb[1], $rgb[2])
 
 $hasPrev = -not [string]::IsNullOrEmpty($preview)
 $W = 430
-$H = if ($hasPrev) { 256 } else { 170 }
+$H = if ($hasPrev) { 242 } else { 156 }
 
 $bgPage   = [System.Drawing.Color]::FromArgb(19, 20, 29)
 $bgCard   = [System.Drawing.Color]::FromArgb(29, 31, 44)
@@ -574,11 +574,12 @@ $btnClose.TabStop = $false
 $btnClose.Add_Click({ $script:res = 'deny'; $form.Close() })
 $header.Controls.Add($btnClose)
 
-# Contact card
+# Contact card (compact: name on left, phone/JID right-aligned on same row)
+$cardW = $W - 28
 $card = New-Object System.Windows.Forms.Panel
 $card.BackColor = $bgCard
 $card.Location = New-Object System.Drawing.Point(14, 38)
-$card.Size = New-Object System.Drawing.Size(($W - 28), 66)
+$card.Size = New-Object System.Drawing.Size($cardW, 52)
 $card.Add_Paint({
     param($s, $e)
     $pen = New-Object System.Drawing.Pen($border, 1)
@@ -591,35 +592,42 @@ $lblBadge = New-Object System.Windows.Forms.Label
 $lblBadge.Text = $badge
 $lblBadge.Font = New-Object System.Drawing.Font('Segoe UI', 6.75, [System.Drawing.FontStyle]::Bold)
 $lblBadge.ForeColor = $accent
-$lblBadge.Location = New-Object System.Drawing.Point(12, 8)
+$lblBadge.Location = New-Object System.Drawing.Point(12, 7)
 $lblBadge.AutoSize = $true
 $card.Controls.Add($lblBadge)
+
+$showSub = ($name -ne $target) -and -not [string]::IsNullOrEmpty($target)
+$nameW = if ($showSub) { $cardW - 190 } else { $cardW - 24 }
 
 $lblName = New-Object System.Windows.Forms.Label
 $lblName.Text = $name
 $lblName.Font = New-Object System.Drawing.Font('Segoe UI', 10.5, [System.Drawing.FontStyle]::Bold)
 $lblName.ForeColor = $textPri
 $lblName.Location = New-Object System.Drawing.Point(11, 22)
-$lblName.Size = New-Object System.Drawing.Size(($W - 52), 22)
+$lblName.Size = New-Object System.Drawing.Size($nameW, 22)
+$lblName.TextAlign = 'MiddleLeft'
 $lblName.AutoEllipsis = $true
 $card.Controls.Add($lblName)
 
-$lblSub = New-Object System.Windows.Forms.Label
-$lblSub.Text = $target
-$lblSub.Font = New-Object System.Drawing.Font('Consolas', 8)
-$lblSub.ForeColor = $textSub
-$lblSub.Location = New-Object System.Drawing.Point(12, 45)
-$lblSub.Size = New-Object System.Drawing.Size(($W - 52), 15)
-$lblSub.AutoEllipsis = $true
-$card.Controls.Add($lblSub)
+if ($showSub) {
+    $lblSub = New-Object System.Windows.Forms.Label
+    $lblSub.Text = $target
+    $lblSub.Font = New-Object System.Drawing.Font('Consolas', 8.5)
+    $lblSub.ForeColor = $textSub
+    $lblSub.Location = New-Object System.Drawing.Point(($cardW - 176), 23)
+    $lblSub.Size = New-Object System.Drawing.Size(164, 21)
+    $lblSub.TextAlign = 'MiddleRight'
+    $lblSub.AutoEllipsis = $true
+    $card.Controls.Add($lblSub)
+}
 
 # Message preview (when applicable)
-$btnY = 118
+$btnY = 104
 if ($hasPrev) {
     $prevBox = New-Object System.Windows.Forms.Panel
     $prevBox.BackColor = $bgInset
-    $prevBox.Location = New-Object System.Drawing.Point(14, 112)
-    $prevBox.Size = New-Object System.Drawing.Size(($W - 28), 80)
+    $prevBox.Location = New-Object System.Drawing.Point(14, 98)
+    $prevBox.Size = New-Object System.Drawing.Size($cardW, 80)
     $prevBox.Add_Paint({
         param($s, $e)
         $pen = New-Object System.Drawing.Pen($border, 1)
@@ -649,7 +657,7 @@ if ($hasPrev) {
     })
     $prevBox.Controls.Add($txtPrev)
 
-    $btnY = 206
+    $btnY = 192
 }
 
 # Countdown hairline
