@@ -392,6 +392,39 @@ func (s *MessageStore) ResolveJIDAliases(target string) []string {
 	return aliases
 }
 
+// LookupDisplayName returns the human-readable contact or group name for a JID if known locally.
+func (s *MessageStore) LookupDisplayName(jid string) string {
+	clean := strings.TrimSpace(jid)
+	if clean == "" {
+		return ""
+	}
+	if strings.HasSuffix(strings.ToLower(clean), "@g.us") {
+		var name sql.NullString
+		if err := s.db.QueryRow(`SELECT chat_name FROM mcp_chat_meta WHERE chat_jid = ?`, clean).Scan(&name); err == nil && strings.TrimSpace(name.String) != "" {
+			return strings.TrimSpace(name.String)
+		}
+		return ""
+	}
+
+	aliases := s.lookupLIDMappings(clean)
+	candidates := append([]string{clean}, aliases...)
+	for _, c := range candidates {
+		var full, push, first sql.NullString
+		err := s.db.QueryRow(
+			`SELECT full_name, push_name, first_name FROM whatsmeow_contacts WHERE their_jid = ? LIMIT 1`,
+			c,
+		).Scan(&full, &push, &first)
+		if err == nil {
+			for _, v := range []sql.NullString{full, push, first} {
+				if v.Valid && strings.TrimSpace(v.String) != "" {
+					return strings.TrimSpace(v.String)
+				}
+			}
+		}
+	}
+	return ""
+}
+
 // ResolvePermissionTargets returns exact/canonical JIDs for guardrail checks.
 // Returns matched JIDs without letting substring group matches shadow exact private contacts.
 func (s *MessageStore) ResolvePermissionTargets(target string) []string {

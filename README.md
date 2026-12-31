@@ -10,9 +10,21 @@
 [![RAM](https://img.shields.io/badge/RAM-~30%20MB-00B894?style=flat-square)](#why-this-instead-of-browser-bots)
 [![Release](https://img.shields.io/github/v/release/gauravrajpurohit110-star/whatsapp-mcp-server?style=flat-square&label=Release&color=0984E3)](https://github.com/gauravrajpurohit110-star/whatsapp-mcp-server/releases)
 
-[Quick Start](#quick-start) · [Features](#key-features) · [Tools](#available-mcp-tools) · [Security](#security--guardrails) · [AI Agent Setup](./SETUP_AGENT.md)
+[One-Line Setup](#one-line-setup-recommended) · [Manual Quick Start](#quick-start) · [Features](#key-features) · [Tools](#available-mcp-tools) · [Security](#security--guardrails)
 
 </div>
+
+---
+
+## One-Line Setup (Recommended)
+
+Don't want to configure anything manually? Paste this single line into your agentic IDE (Antigravity, Cursor, Claude Code, Windsurf, etc.):
+
+```text
+https://github.com/gauravrajpurohit110-star/whatsapp-mcp-server set up this mcp and connect with yourself
+```
+
+Your AI assistant will follow [`SETUP_AGENT.md`](./SETUP_AGENT.md) to download the right binary, create your local `whitelist.json`, connect the MCP server to itself, and ask you to scan the WhatsApp QR code **once**. Everything else stays locked behind the guardrail popup until you approve it.
 
 ---
 
@@ -61,7 +73,7 @@ flowchart LR
 ## Key Features
 
 - **Native & Ultra-Lightweight** — Single compiled binary speaking WhatsApp Multi-Device directly. Uses ~30 MB RAM and stays silent on stdout so MCP JSON-RPC never breaks.
-- **Strict Permission Guardrails** — Reading group chats is configurable (`allow_all_groups_read`). Private 1-on-1 reads and **every** outgoing message require either pre-approval in `whitelist.json` or live confirmation via a top-most Windows dialog (**Allow Once**, **Always Allow**, **Deny**) with a 45-second auto-deny timeout. On Linux/macOS, interactive popups are not available yet—unapproved actions fail closed until preconfigured in `whitelist.json`.
+- **Strict Permission Guardrails** — Reading group chats is configurable (`allow_all_groups_read`). Private 1-on-1 reads and **every** outgoing message (text, document, voice note) require either pre-approval in `whitelist.json` or live confirmation via a compact Windows popup (**Send**, **Always Allow Permission**, **Denied** for sends; **Allow Once**, **Always Allow Permission**, **Denied** for reads) with a 45-second auto-deny countdown. Ambiguous contact names and broadcast/newsletter targets fail closed. On Linux/macOS, interactive popups are not available yet—unapproved actions fail closed until preconfigured in `whitelist.json`.
 - **Privacy-Aware Search & Previews** — `search_messages` and `get_unread_messages` exclude unapproved private chats, and `list_recent_chats` automatically redacts their previews.
 - **On-Demand Chat History Sync** — Keep your database small. Pull older message history for **one specific chat** whenever you need it via `sync_chat_history`, without mirroring your entire account.
 - **Unread Tracking & Smart JID Resolution** — Filter by `unread_only`, check live read receipts, and query chats by phone number, contact name, group name, or `@lid` seamlessly.

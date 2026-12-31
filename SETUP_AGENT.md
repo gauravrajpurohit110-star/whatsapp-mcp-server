@@ -1,65 +1,56 @@
-# AI Agent Setup Guide — WhatsApp MCP Server
+# AI Agent One-Line Setup Guide — WhatsApp MCP Server
 
-This guide is written specifically for an AI coding assistant helping a user install, authenticate, customize, and securely connect **WhatsApp MCP Server**.
+If a user pasted:
+> `https://github.com/gauravrajpurohit110-star/whatsapp-mcp-server set up this mcp and connect with yourself`
 
-> **Security Rule:** Never ask the user to paste their `neonize_session.sqlite3`, `.mcp_token`, or personal contacts into public logs, commits, or pull requests. Keep `whitelist.json`, `*.sqlite3*`, and `.mcp_token` strictly local and gitignored.
+Follow these exact steps end-to-end with minimal questions. Only interrupt the user when they need to **scan the WhatsApp QR code**.
+
+> **Hard Security Rules**
+> - NEVER read, print, commit, or upload `neonize_session.sqlite3`, `.mcp_token`, `whatsapp_qr.png`, or `whitelist.json`.
+> - Default every contact to `always_allow_read: false` and `always_allow_send: false` unless the user explicitly asks to pre-approve them.
+> - On **Windows**, keep interactive popups enabled (do **not** set `WHATSAPP_MCP_HEADLESS=1`). On **Linux/macOS**, tell the user popups aren't available so unapproved contacts are denied until added to `whitelist.json`.
 
 ---
 
-## Step 1: Obtain the Binary
+## 1. Detect OS & Install Binary (No Compiler Needed)
 
-Choose one option based on the user's OS and preferences:
+Create a clean local folder (e.g. `~/whatsapp-mcp` or `%USERPROFILE%\whatsapp-mcp`) and download the matching binary from the latest GitHub Release:
 
-- **Option A — Prebuilt Windows Binary (Recommended, zero local Go required):**
-  Download `whatsapp-mcp.exe` from the repository's **Latest Release** on GitHub and place it in a dedicated local folder (e.g. `~/whatsapp-mcp/`).
-- **Option B — Cloud Build via GitHub Actions:**
-  Fork/clone the repo and trigger `.github/workflows/build.yml` (`workflow_dispatch`) to cross-compile `whatsapp-mcp.exe` in the cloud.
-- **Option C — Build Locally (only if Go + CGO + MinGW/GCC are already installed):**
+- **Windows (amd64):**
+  ```powershell
+  $dir = "$env:USERPROFILE\whatsapp-mcp"
+  New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  Invoke-WebRequest -Uri "https://github.com/gauravrajpurohit110-star/whatsapp-mcp-server/releases/latest/download/whatsapp-mcp.exe" -OutFile "$dir\whatsapp-mcp.exe"
+  ```
+- **Linux (amd64):**
   ```bash
-  CGO_ENABLED=1 go build -ldflags="-s -w" -o whatsapp-mcp.exe main.go
+  mkdir -p ~/whatsapp-mcp
+  curl -fsSL "https://github.com/gauravrajpurohit110-star/whatsapp-mcp-server/releases/latest/download/whatsapp-mcp-linux-amd64" -o ~/whatsapp-mcp/whatsapp-mcp
+  chmod +x ~/whatsapp-mcp/whatsapp-mcp
   ```
 
----
-
-## Step 2: Create the User's Whitelist
-
-1. Copy the template:
-   ```bash
-   cp whitelist.example.json whitelist.json
-   ```
-2. Ask the user which policy they want:
-   - Should group reading be allowed automatically? (`"allow_all_groups_read": true` or `false`)
-   - Which contacts (phone numbers with country code, digits only, e.g. `15551234567`) should be pre-approved for `always_allow_read` or `always_allow_send`?
-3. Save their answers into `whitelist.json` (leave sensitive contacts as `false` so the interactive guardrail popup asks each time).
+*(Fallback if download fails or on another CPU arch: clone this repo and run `CGO_ENABLED=1 go build -ldflags="-s -w" -o whatsapp-mcp main.go`.)*
 
 ---
 
-## Step 3: Authenticate WhatsApp (One-Time Pairing)
+## 2. Create Safe Default `whitelist.json`
 
-Run the binary in pairing mode inside a visible terminal so the user can scan the QR code:
+Inside the same folder as the binary, create `whitelist.json` (identical to `whitelist.example.json`):
 
-```bash
-./whatsapp-mcp.exe --pair-qr
+```json
+{
+  "allow_all_groups_read": true,
+  "contacts": {}
+}
 ```
 
-Instruct the user:
-1. Open **WhatsApp** on your phone.
-2. Go to **Settings / Menu → Linked Devices → Link a Device**.
-3. Scan the QR code shown in the terminal (or open `whatsapp_qr.png` generated in the same folder).
-4. Wait until the terminal prints `WhatsApp connected successfully!`, then press `Ctrl+C`.
-5. Delete `whatsapp_qr.png` if desired (it is gitignored).
-
-The session is now persisted in `neonize_session.sqlite3`. Do **not** commit or share this file.
+Do **not** pre-approve any private contact automatically. Every private read and every outgoing send will require the user's explicit approval (**Send** / **Always Allow Permission** / **Denied**).
 
 ---
 
-## Step 4: Configure the MCP Client
+## 3. Connect the MCP Server to Yourself (Stdio Default)
 
-Ask the user whether they want **Local Desktop (Stdio)** or **Remote/Web (HTTP + Bearer Auth)**.
-
-### Mode A: Local Desktop (Stdio — Default)
-
-Add this entry to the user's MCP config file (Claude Desktop, Cursor, Antigravity, etc.):
+Add the `"whatsapp"` entry to your own MCP config file using the **absolute path** to the binary you just downloaded (preserve all existing `mcpServers` entries!):
 
 ```json
 {
@@ -71,50 +62,32 @@ Add this entry to the user's MCP config file (Claude Desktop, Cursor, Antigravit
 }
 ```
 
-### Mode B: Remote / Web Client (HTTP/SSE + Bearer Auth)
-
-1. Start the server bound strictly to localhost:
-   ```bash
-   ./whatsapp-mcp.exe --http 127.0.0.1:8080
-   ```
-   - On first run, it generates a cryptographically random Bearer token (`wmcp_...`) and saves it to `.mcp_token` (or supply your own via `--token` / `WHATSAPP_MCP_TOKEN`).
-   - Never bind to `0.0.0.0` without a TLS reverse proxy and firewall.
-2. Expose `http://127.0.0.1:8080` over **HTTPS** using a tunnel (e.g. `localhost.run` via OpenSSH, Tailscale Funnel, or a named Cloudflare Tunnel):
-   ```bash
-   ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -R 80:127.0.0.1:8080 nokey@localhost.run
-   ```
-3. Configure the remote AI client with:
-   - **Streamable HTTP URL:** `https://<tunnel-domain>/mcp`
-   - **SSE URL (if required):** `https://<tunnel-domain>/sse`
-   - **Header:** `Authorization: Bearer <token from .mcp_token>`
+*(For remote/web clients like Gemini Spark instead of local stdio, run `./whatsapp-mcp.exe --http 127.0.0.1:8080`, expose localhost through an HTTPS tunnel, and connect to `/mcp` or `/sse` with `Authorization: Bearer <token from .mcp_token>`.)*
 
 ---
 
-## Step 5: Optional Voice Notes Setup
+## 4. Ask the User to Authenticate WhatsApp (One Time)
 
-To enable `send_whatsapp_voice_message`, set these environment variables (or add the executables to `PATH`):
+Run in a **visible terminal** (not hidden/headless):
 
-- `PHONON_EXE` — path to `ptts.exe` (Gradium Phonon CLI)
-- `FFMPEG_EXE` — path to `ffmpeg.exe` (for Opus `.ogg` encoding)
-- `PHONON_VOICE_PATH` — *(optional)* path to a custom `.safetensors` voice file
+- **Windows:** `& "$env:USERPROFILE\whatsapp-mcp\whatsapp-mcp.exe" --pair-qr`
+- **Linux:** `~/whatsapp-mcp/whatsapp-mcp --pair-qr`
 
-If these are not installed, all other 13 text, media, history, group, and whitelist tools continue to work normally.
+Tell the user:
+1. Open **WhatsApp** on your phone.
+2. Go to **Linked Devices → Link a Device**.
+3. Scan the QR code shown in the terminal (or open `whatsapp_qr.png` in that folder).
+4. Let me know once it says connected!
 
----
-
-## Step 6: Verify the Setup
-
-Call these MCP tools after restarting/reloading the client:
-1. `get_whatsapp_status` — confirm `"connected": true` and non-zero `contacts_count`.
-2. `list_whitelist` — confirm the user's permission rules match what they requested.
-3. `list_whatsapp_groups` — confirm groups load cleanly.
-
-If a user wants to pull older messages for a specific chat, call `sync_chat_history(chat_jid, count=50)`. Note that on-demand sync requires at least 1 anchor message for that chat in the local SQLite database.
+Then stop the `--pair-qr` process (Ctrl+C) and delete `whatsapp_qr.png` if present. The session is now saved safely in `neonize_session.sqlite3`.
 
 ---
 
-## Safety Checklist Before Finishing
+## 5. Verify & Finish
 
-- [ ] `neonize_session.sqlite3`, `.mcp_token`, `whitelist.json`, and `whatsapp_qr.png` are NOT committed to git.
-- [ ] HTTP mode (if used) binds to `127.0.0.1`, uses HTTPS, and enforces Bearer token authentication.
-- [ ] Unapproved private chats remain `always_allow_read: false` and `always_allow_send: false` unless the user explicitly requested otherwise.
+1. Reload/refresh your MCP client so the `whatsapp` tools load.
+2. Call `get_whatsapp_status` and confirm `"connected": true`.
+3. Call `list_whitelist` and confirm no private contacts were pre-approved without permission.
+4. Reply concisely telling the user setup is complete and remind them:
+   - Unapproved private reads and **all** outgoing messages require their confirmation popup on Windows (**Send**, **Always Allow Permission**, **Denied**).
+   - *(Optional)* Set `PHONON_EXE`, `FFMPEG_EXE`, and `PHONON_VOICE_PATH` later if they want TTS voice notes.

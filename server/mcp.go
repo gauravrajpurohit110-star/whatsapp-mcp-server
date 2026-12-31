@@ -21,12 +21,16 @@ import (
 	"whatsapp-mcp/whatsapp"
 )
 
-const AppVersion = "1.3.0"
+const AppVersion = "1.4.0"
 
 type MCPOptions struct {
 	ClientMgr     *whatsapp.ClientManager
 	Whitelist     *config.WhitelistConfig
 	WhitelistPath string
+	// Optional hooks for unit testing (default to ClientMgr methods when nil).
+	SendTextFunc  func(recipient, message string) (*whatsapp.SendResult, error)
+	SendDocFunc   func(recipient, filePath, caption string) (*whatsapp.SendResult, error)
+	SendVoiceFunc func(recipient, text, voice string, temperature, durationDelta float64, lang string) (*whatsapp.SendResult, error)
 }
 
 func getArgs(req mcp.CallToolRequest) map[string]interface{} {
@@ -43,13 +47,59 @@ func getArgs(req mcp.CallToolRequest) map[string]interface{} {
 	return make(map[string]interface{})
 }
 
+func isBroadcastOrNewsletter(target string) bool {
+	lower := strings.ToLower(strings.TrimSpace(target))
+	return lower == "status@broadcast" ||
+		strings.HasSuffix(lower, "@broadcast") ||
+		strings.HasSuffix(lower, "@newsletter")
+}
+
+func isCanonicalOrPhoneTarget(target string) bool {
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasSuffix(lower, "@g.us") || strings.HasSuffix(lower, "@s.whatsapp.net") || strings.HasSuffix(lower, "@lid") {
+		return true
+	}
+	if strings.Contains(trimmed, "@") {
+		return false
+	}
+	digits := 0
+	for _, r := range trimmed {
+		if r >= '0' && r <= '9' {
+			digits++
+		} else if r != '+' && r != '-' && r != ' ' && r != '(' && r != ')' {
+			return false
+		}
+	}
+	return digits >= 7
+}
+
+func validateSendTarget(permTarget string) error {
+	if isBroadcastOrNewsletter(permTarget) {
+		return fmt.Errorf("sending to broadcast/status/newsletter target %q is blocked by guardrail", permTarget)
+	}
+	if !isCanonicalOrPhoneTarget(permTarget) {
+		return fmt.Errorf("could not resolve recipient %q to a unique phone number or WhatsApp JID; refusing to guess", permTarget)
+	}
+	return nil
+}
+
+func checkActionPermission(opts *MCPOptions, action, permTarget, preview, whitelistPath string) (bool, string) {
+	displayHint := opts.ClientMgr.MsgStore.LookupDisplayName(permTarget)
+	return opts.Whitelist.CheckPermissionWithDisplayName(action, permTarget, displayHint, preview, whitelistPath)
+}
+
 // resolvePermTarget resolves a chat/contact/group target to a canonical JID for guardrail checks.
-// Fail-closed: if a name ambiguously matches both a private chat and a group, returns an error
-// so a substring group match can never bypass private-chat permission prompts.
+// Fail-closed: if a name ambiguously matches multiple distinct contacts/groups (or mixes a group
+// with a private contact), returns an error so the wrong person or a group can never bypass checks.
 func resolvePermTarget(opts *MCPOptions, target string) (string, error) {
-	candidates := opts.ClientMgr.MsgStore.ResolvePermissionTargets(target)
+	trimmed := strings.TrimSpace(target)
+	candidates := opts.ClientMgr.MsgStore.ResolvePermissionTargets(trimmed)
 	if len(candidates) == 0 {
-		return target, nil
+		return trimmed, nil
 	}
 
 	var groups, users, lids []string
@@ -69,10 +119,33 @@ func resolvePermTarget(opts *MCPOptions, target string) (string, error) {
 		}
 	}
 
-	// Ambiguous name matches both group(s) and private user(s): force caller to pass explicit JID
-	if len(groups) > 0 && (len(users) > 0 || len(lids) > 0) && !strings.Contains(target, "@") {
-		return "", fmt.Errorf("ambiguous target %q matches both group (%s) and private contact (%s); pass an explicit JID", target, groups[0], append(users, lids...)[0])
+	isExplicitJID := strings.Contains(trimmed, "@")
+	if !isExplicitJID {
+		if len(groups) > 0 && (len(users) > 0 || len(lids) > 0) {
+			return "", fmt.Errorf("ambiguous target %q matches both group (%s) and private contact (%s); pass an explicit JID", target, groups[0], append(users, lids...)[0])
+		}
+		if len(users) > 1 {
+			return "", fmt.Errorf("ambiguous target %q matches multiple contacts (%s); pass a phone number or explicit JID", target, strings.Join(users, ", "))
+		}
+		if len(groups) > 1 {
+			return "", fmt.Errorf("ambiguous target %q matches multiple groups (%s); pass an explicit group JID", target, strings.Join(groups, ", "))
+		}
+		if len(users) == 0 && len(lids) > 1 {
+			return "", fmt.Errorf("ambiguous target %q matches multiple contacts (%s); pass an explicit JID", target, strings.Join(lids, ", "))
+		}
+		if len(users) == 1 && len(lids) > 0 {
+			mappedSet := make(map[string]bool)
+			for _, a := range opts.ClientMgr.MsgStore.ResolvePermissionTargets(users[0]) {
+				mappedSet[a] = true
+			}
+			for _, l := range lids {
+				if !mappedSet[l] {
+					return "", fmt.Errorf("ambiguous target %q matches multiple contacts (%s, %s); pass an explicit JID", target, users[0], l)
+				}
+			}
+		}
 	}
+
 	if len(users) > 0 {
 		return users[0], nil
 	}
@@ -136,12 +209,19 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		allowed, reason := opts.Whitelist.CheckPermission("send_message", permTarget, message, opts.WhitelistPath)
+		if err := validateSendTarget(permTarget); err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", err)), nil
+		}
+		allowed, reason := checkActionPermission(opts, "send_message", permTarget, message, opts.WhitelistPath)
 		if !allowed {
 			return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", reason)), nil
 		}
 
-		res, err := opts.ClientMgr.SendMessage(permTarget, message)
+		sendFn := opts.SendTextFunc
+		if sendFn == nil {
+			sendFn = opts.ClientMgr.SendMessage
+		}
+		res, err := sendFn(permTarget, message)
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Failed to send message: %v", err)), nil
 		}
@@ -174,12 +254,19 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		allowed, reason := opts.Whitelist.CheckPermission("send_message", permTarget, preview, opts.WhitelistPath)
+		if err := validateSendTarget(permTarget); err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", err)), nil
+		}
+		allowed, reason := checkActionPermission(opts, "send_message", permTarget, preview, opts.WhitelistPath)
 		if !allowed {
 			return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", reason)), nil
 		}
 
-		res, err := opts.ClientMgr.SendDocument(permTarget, filePath, caption)
+		sendDocFn := opts.SendDocFunc
+		if sendDocFn == nil {
+			sendDocFn = opts.ClientMgr.SendDocument
+		}
+		res, err := sendDocFn(permTarget, filePath, caption)
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Failed to send document: %v", err)), nil
 		}
@@ -224,12 +311,19 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		allowed, reason := opts.Whitelist.CheckPermission("send_message", permTarget, preview, opts.WhitelistPath)
+		if err := validateSendTarget(permTarget); err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", err)), nil
+		}
+		allowed, reason := checkActionPermission(opts, "send_message", permTarget, preview, opts.WhitelistPath)
 		if !allowed {
 			return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", reason)), nil
 		}
 
-		res, err := opts.ClientMgr.SendVoiceMessage(permTarget, text, voice, temperature, durationDelta, lang)
+		sendVoiceFn := opts.SendVoiceFunc
+		if sendVoiceFn == nil {
+			sendVoiceFn = opts.ClientMgr.SendVoiceMessage
+		}
+		res, err := sendVoiceFn(permTarget, text, voice, temperature, durationDelta, lang)
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Failed to send voice message: %v", err)), nil
 		}
@@ -264,7 +358,7 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 
-		allowed, reason := opts.Whitelist.CheckPermission("read_chat", permTarget, "", opts.WhitelistPath)
+		allowed, reason := checkActionPermission(opts, "read_chat", permTarget, "", opts.WhitelistPath)
 		if !allowed {
 			return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", reason)), nil
 		}
@@ -410,18 +504,25 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 			allowSend = &as
 		}
 
+		permTarget, err := resolvePermTarget(opts, phone)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+
 		// Prevent AI / prompt injection from silently granting permanent access without user approval
 		granting := (allowRead != nil && *allowRead) || (allowSend != nil && *allowSend)
 		if granting {
 			preview := fmt.Sprintf("always_allow_read=%v, always_allow_send=%v", ptrBoolStr(allowRead), ptrBoolStr(allowSend))
-			allowed, reason := opts.Whitelist.CheckPermission("update_whitelist", phone, preview, "")
+			allowed, reason := checkActionPermission(opts, "update_whitelist", permTarget, preview, "")
 			if !allowed {
 				return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", reason)), nil
 			}
 		}
 
-		updated := opts.Whitelist.UpdateContact(phone, name, allowRead, allowSend)
+		storeKey, prev, existed := opts.Whitelist.SnapshotKey(permTarget)
+		updated := opts.Whitelist.UpdateContact(permTarget, name, allowRead, allowSend)
 		if err := opts.Whitelist.Save(opts.WhitelistPath); err != nil {
+			opts.Whitelist.RestoreKey(storeKey, prev, existed)
 			return mcp.NewToolResultError(fmt.Sprintf("Failed saving whitelist: %v", err)), nil
 		}
 
@@ -486,7 +587,7 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		allowed, reason := opts.Whitelist.CheckPermission("read_chat", permTarget, "", opts.WhitelistPath)
+		allowed, reason := checkActionPermission(opts, "read_chat", permTarget, "", opts.WhitelistPath)
 		if !allowed {
 			return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", reason)), nil
 		}
@@ -522,7 +623,7 @@ func CreateServer(opts *MCPOptions) *server.MCPServer {
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		allowed, reason := opts.Whitelist.CheckPermission("read_chat", permTarget, "", opts.WhitelistPath)
+		allowed, reason := checkActionPermission(opts, "read_chat", permTarget, "", opts.WhitelistPath)
 		if !allowed {
 			return mcp.NewToolResultError(fmt.Sprintf("ACCESS_DENIED: %s", reason)), nil
 		}
