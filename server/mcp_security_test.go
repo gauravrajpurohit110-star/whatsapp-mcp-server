@@ -505,20 +505,46 @@ func TestSecurity_ChatListenerEnforcesSendOrReadGuardrail(t *testing.T) {
 		return "deny"
 	})
 
-	// Auto-reply listener requires send_message approval
+	// Auto-reply listener checks read_chat FIRST so denying read never persists send permission
 	if txt, isErr := h.callTool(t, "start_chat_listener", map[string]any{
 		"chat_jid":         "15557770001",
 		"reply_text":       "Auto reply test",
 		"duration_seconds": float64(120),
 		"max_replies":      float64(2),
 	}); !isErr || !strings.Contains(txt, "ACCESS_DENIED") {
-		t.Fatalf("expected auto-reply listener denied, isErr=%v text=%s", isErr, txt)
+		t.Fatalf("expected auto-reply listener denied on read_chat, isErr=%v text=%s", isErr, txt)
+	}
+	if lastAction != "read_chat" {
+		t.Fatalf("expected read_chat checked first for auto-reply listener, got %q", lastAction)
+	}
+
+	// Once read_chat is approved, send_message must still prompt with Auto-Reply Listener preview
+	mockPrompt(t, func(action, name, target, preview string) string {
+		lastAction = action
+		lastPreview = preview
+		if action == "read_chat" {
+			return "once"
+		}
+		return "deny"
+	})
+	if txt, isErr := h.callTool(t, "start_chat_listener", map[string]any{
+		"chat_jid":         "15557770001",
+		"reply_text":       "Auto reply test",
+		"duration_seconds": float64(120),
+		"max_replies":      float64(2),
+	}); !isErr || !strings.Contains(txt, "ACCESS_DENIED") {
+		t.Fatalf("expected auto-reply listener denied on send_message, isErr=%v text=%s", isErr, txt)
 	}
 	if lastAction != "send_message" || !strings.Contains(lastPreview, "Auto-Reply Listener") {
 		t.Fatalf("expected send_message auto-reply preview, got action=%q preview=%q", lastAction, lastPreview)
 	}
 
 	// Listen-only mode requires read_chat approval
+	mockPrompt(t, func(action, name, target, preview string) string {
+		lastAction = action
+		lastPreview = preview
+		return "deny"
+	})
 	if txt, isErr := h.callTool(t, "start_chat_listener", map[string]any{
 		"chat_jid": "15557770001",
 	}); !isErr || !strings.Contains(txt, "ACCESS_DENIED") {
