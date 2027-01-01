@@ -90,4 +90,4 @@ Then stop the `--pair-qr` process (Ctrl+C) and delete `whatsapp_qr.png` if prese
 3. Call `list_whitelist` and confirm no private contacts were pre-approved without permission.
 4. Reply concisely telling the user setup is complete and remind them:
    - Unapproved private reads (**Allow Once** / **Always Allow Permission** / **Denied**) and unapproved sends (**Send** / **Always Allow Permission** / **Denied**) require their confirmation popup on Windows; file uploads (`always_allow_send_files`) and custom download paths prompt separately.
-   - *(Optional)* Set `PHONON_EXE`, `FFMPEG_EXE`, and `PHONON_VOICE_PATH` later if they want TTS voice notes.
+   - *(Optional)* Set `PHONON_EXE`, `FFMPEG_EXE`, and `PHONON_VOICE_PATH` or othertts later if they want TTS voice notes.
